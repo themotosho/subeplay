@@ -1,0 +1,7 @@
+/target/
+/dist/
+/libs/
+/portable_data/
+aeonflux-state.json
+.DS_Store
+*.swp

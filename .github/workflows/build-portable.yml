@@ -1,0 +1,78 @@
+name: Build Portable AeonFlux Player (macOS, Windows, Linux)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  package-macos:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install mpv & pkg-config
+        run: brew install mpv pkg-config
+      - name: Run unit tests
+        run: cargo test
+      - name: Build self-contained macOS portable .app & .zip
+        run: bash scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AeonFluxPlayer-macos-${{ matrix.arch }}
+          path: dist/AeonFluxPlayer-macos-*.zip
+
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download libmpv Windows dev package
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
+          $asset = $release.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-\d+.*\.7z$" } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv-dev.7z
+          7z x mpv-dev.7z -olibs\windows -y
+          if (-not (Test-Path libs\windows\mpv.lib) -and (Test-Path libs\windows\mpv.def)) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vsPath = & $vswhere -latest -property installationPath
+            $libExe = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe" | Select-Object -First 1 -ExpandProperty FullName
+            & $libExe /def:libs\windows\mpv.def /machine:x64 /out:libs\windows\mpv.lib
+          }
+      - name: Run unit tests & build portable Windows zip
+        shell: pwsh
+        run: |
+          $env:MPV_LIB_DIR = "$PWD\libs\windows"
+          cargo test
+          .\scripts\package-windows.ps1 -MpvLibDir "$PWD\libs\windows"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AeonFluxPlayer-windows-x64
+          path: dist/AeonFluxPlayer-windows-x64.zip
+
+  package-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install libmpv & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmpv-dev pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+      - name: Run unit tests
+        run: cargo test
+      - name: Build portable Linux tar.gz
+        run: bash scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AeonFluxPlayer-linux-x86_64
+          path: dist/AeonFluxPlayer-linux-*.tar.gz

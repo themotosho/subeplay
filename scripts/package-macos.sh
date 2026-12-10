@@ -9,7 +9,7 @@ APP_DIR="$OUT_ROOT/$APP_NAME"
 BIN_NAME="aeonflux-player"
 ZIP_PATH="$ROOT_DIR/dist/AeonFluxPlayer-macos-${ARCH}.zip"
 
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 echo "==> Building release binary ($ARCH)..."
 cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml"

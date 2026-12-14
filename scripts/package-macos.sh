@@ -105,7 +105,10 @@ with open(out_icns, "wb") as f:
     f.write(icns)
 PY
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+APP_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
+APP_VERSION="${APP_VERSION:-0.1.0}"
+
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -127,7 +130,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -256,11 +259,11 @@ for rp in otool_rpaths(exe_path):
     if rp.startswith("/opt/homebrew") or rp.startswith("/usr/local"):
         subprocess.run(["install_name_tool", "-delete_rpath", rp, exe_path], check=False)
 
-# Verify ZERO external /opt/homebrew or /usr/local references remain anywhere
+# Verify ZERO external /opt/homebrew, /usr/local, or unresolved @rpath references remain anywhere
 bad = []
 for p in [exe_path] + [v[0] for v in bundled.values()]:
     for dep in otool_deps(p):
-        if dep.startswith("/opt/homebrew") or dep.startswith("/usr/local"):
+        if dep.startswith("/opt/homebrew") or dep.startswith("/usr/local") or dep.startswith("@rpath/"):
             bad.append((p, dep))
 
 if bad:

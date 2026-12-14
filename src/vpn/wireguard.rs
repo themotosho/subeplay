@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,12 +15,17 @@ use smoltcp::socket::dns::{self, QueryHandle};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{DnsQueryType, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
+use zeroize::Zeroize;
 
 use super::wireguard_conf::WireGuardConfig;
+use crate::security;
 
 const TCP_RX_BUF: usize = 128 * 1024;
 const TCP_TX_BUF: usize = 64 * 1024;
 const MAX_DNS_QUERIES: usize = 16;
+const MAX_RX_QUEUE_PKTS: usize = 4096;
+const MAX_UDP_PKTS_PER_TICK: usize = 64;
+const MAX_ACTIVE_STREAMS: usize = 128;
 
 struct WgVirtualDevice {
     rx_queue: VecDeque<Vec<u8>>,
@@ -100,10 +105,12 @@ enum ConnPhase {
     },
     Connecting {
         handle: SocketHandle,
+        local_port: u16,
         started_at: Instant,
     },
     Active {
         handle: SocketHandle,
+        local_port: u16,
     },
 }
 
@@ -130,9 +137,9 @@ pub struct WgTunnel {
 
 impl WgTunnel {
     pub fn connect(config: &WireGuardConfig) -> Result<Arc<Self>, String> {
-        let priv_bytes = config.private_key_bytes()?;
+        let mut priv_bytes = config.private_key_bytes()?;
         let pub_bytes = config.peer_public_key_bytes()?;
-        let psk_bytes = config.preshared_key_bytes()?;
+        let mut psk_bytes = config.preshared_key_bytes()?;
 
         let endpoint_addr: SocketAddr = config
             .endpoint
@@ -152,14 +159,19 @@ impl WgTunnel {
         udp.set_nonblocking(true)
             .map_err(|e| format!("Failed setting UDP socket nonblocking: {e}"))?;
 
+        let tunn_idx = (security::random_u64() as u32) | 1;
         let tunn = Tunn::new(
             StaticSecret::from(priv_bytes),
             PublicKey::from(pub_bytes),
             psk_bytes,
             config.persistent_keepalive,
-            1,
+            tunn_idx,
             None,
         );
+        priv_bytes.zeroize();
+        if let Some(ref mut psk) = psk_bytes {
+            psk.zeroize();
+        }
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<AttachStreamCmd>();
         let (hs_tx, hs_rx) = mpsc::channel::<Result<(), String>>();
@@ -258,21 +270,15 @@ fn run_wg_event_loop(
 
     let mut device = WgVirtualDevice::new(config.mtu as usize);
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
-    iface_cfg.random_seed = start_time.elapsed().as_nanos() as u64 ^ 0xA5A5_5A5A_1234_5678;
+    iface_cfg.random_seed = security::random_u64();
 
     let mut iface = Interface::new(iface_cfg, &mut device, now_smol());
     iface.update_ip_addrs(|addrs| {
         if let Some((v4, prefix)) = config.address_v4 {
-            let _ = addrs.push(IpCidr::new(
-                IpAddress::Ipv4(Ipv4Address::from(v4)),
-                prefix,
-            ));
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(v4), prefix));
         }
         if let Some((v6, prefix)) = config.address_v6 {
-            let _ = addrs.push(IpCidr::new(
-                IpAddress::Ipv6(Ipv6Address::from(v6)),
-                prefix,
-            ));
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(v6), prefix));
         }
     });
 
@@ -292,12 +298,8 @@ fn run_wg_event_loop(
         .dns
         .iter()
         .filter_map(|ip| match ip {
-            IpAddr::V4(v4) if config.address_v4.is_some() => {
-                Some(IpAddress::Ipv4(Ipv4Address::from(*v4)))
-            }
-            IpAddr::V6(v6) if config.address_v6.is_some() => {
-                Some(IpAddress::Ipv6(Ipv6Address::from(*v6)))
-            }
+            IpAddr::V4(v4) if config.address_v4.is_some() => Some(IpAddress::Ipv4(*v4)),
+            IpAddr::V6(v6) if config.address_v6.is_some() => Some(IpAddress::Ipv6(*v6)),
             _ => None,
         })
         .collect();
@@ -321,15 +323,16 @@ fn run_wg_event_loop(
     let mut handshake_reported = false;
     let handshake_deadline = Instant::now() + Duration::from_secs(6);
     let mut last_timer_tick = Instant::now();
-    let mut next_ephemeral_port: u16 = 40000;
+    let mut next_ephemeral_port: u16 = 40000 + (security::random_u64() % 15000) as u16;
+    let mut used_ports: HashSet<u16> = HashSet::new();
     let mut streams: Vec<ActiveStream> = Vec::new();
     let mut io_scratch = [0u8; 16384];
 
     while !stop_flag.load(Ordering::Relaxed) {
         let mut did_work = false;
 
-        // 1. Drain incoming encrypted WireGuard UDP packets -> decrypt -> feed into smoltcp RX.
-        loop {
+        // 1. Drain incoming encrypted WireGuard UDP packets (bounded per tick so smoltcp is never starved).
+        for _ in 0..MAX_UDP_PKTS_PER_TICK {
             match udp.recv(&mut udp_buf) {
                 Ok(n) if n > 0 => {
                     did_work = true;
@@ -343,7 +346,9 @@ fn run_wg_event_loop(
                             }
                             TunnResult::WriteToTunnelV4(ip_pkt, _)
                             | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
-                                device.rx_queue.push_back(ip_pkt.to_vec());
+                                if device.rx_queue.len() < MAX_RX_QUEUE_PKTS {
+                                    device.rx_queue.push_back(ip_pkt.to_vec());
+                                }
                                 break;
                             }
                             TunnResult::Done | TunnResult::Err(_) => break,
@@ -385,15 +390,25 @@ fn run_wg_event_loop(
         // 4. Accept newly attached proxy streams from the local HTTP proxy bridge.
         while let Ok(cmd) = cmd_rx.try_recv() {
             did_work = true;
+            if streams.len() >= MAX_ACTIVE_STREAMS {
+                let mut c = cmd.client;
+                let _ = c.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                continue;
+            }
             let _ = cmd.client.set_nonblocking(true);
             let _ = cmd.client.set_nodelay(true);
 
             let initial_queue: VecDeque<u8> = cmd.initial_payload.into();
 
             if let Ok(ip) = cmd.host.parse::<IpAddr>() {
-                if let Some(handle) =
-                    open_tcp_socket(&mut iface, &mut sockets, ip, cmd.port, &mut next_ephemeral_port)
-                {
+                if let Some((handle, local_port)) = open_tcp_socket(
+                    &mut iface,
+                    &mut sockets,
+                    ip,
+                    cmd.port,
+                    &mut next_ephemeral_port,
+                    &mut used_ports,
+                ) {
                     streams.push(ActiveStream {
                         host: cmd.host,
                         port: cmd.port,
@@ -404,6 +419,7 @@ fn run_wg_event_loop(
                         client_eof: false,
                         phase: ConnPhase::Connecting {
                             handle,
+                            local_port,
                             started_at: Instant::now(),
                         },
                     });
@@ -452,6 +468,7 @@ fn run_wg_event_loop(
         while idx < streams.len() {
             let mut drop_stream = false;
             let mut remove_handle: Option<SocketHandle> = None;
+            let mut release_port: Option<u16> = None;
 
             match streams[idx].phase {
                 ConnPhase::ResolvingDns {
@@ -465,15 +482,17 @@ fn run_wg_event_loop(
                             if let Some(&first_ip) = addrs.first() {
                                 let std_ip = smol_to_std_ip(first_ip);
                                 let port = streams[idx].port;
-                                if let Some(handle) = open_tcp_socket(
+                                if let Some((handle, local_port)) = open_tcp_socket(
                                     &mut iface,
                                     &mut sockets,
                                     std_ip,
                                     port,
                                     &mut next_ephemeral_port,
+                                    &mut used_ports,
                                 ) {
                                     streams[idx].phase = ConnPhase::Connecting {
                                         handle,
+                                        local_port,
                                         started_at: Instant::now(),
                                     };
                                     did_work = true;
@@ -525,7 +544,11 @@ fn run_wg_event_loop(
                         }
                     }
                 }
-                ConnPhase::Connecting { handle, started_at } => {
+                ConnPhase::Connecting {
+                    handle,
+                    local_port,
+                    started_at,
+                } => {
                     let sock = sockets.get_mut::<tcp::Socket>(handle);
                     if sock.may_send() && sock.may_recv() {
                         if streams[idx].send_connect_ok {
@@ -533,7 +556,7 @@ fn run_wg_event_loop(
                                 .to_client
                                 .extend(b"HTTP/1.1 200 Connection Established\r\n\r\n");
                         }
-                        streams[idx].phase = ConnPhase::Active { handle };
+                        streams[idx].phase = ConnPhase::Active { handle, local_port };
                         did_work = true;
                     } else if !sock.is_open() || started_at.elapsed() > Duration::from_secs(12) {
                         sock.abort();
@@ -541,10 +564,11 @@ fn run_wg_event_loop(
                             .client
                             .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                         remove_handle = Some(handle);
+                        release_port = Some(local_port);
                         drop_stream = true;
                     }
                 }
-                ConnPhase::Active { handle } => {
+                ConnPhase::Active { handle, local_port } => {
                     let st = &mut streams[idx];
                     let sock = sockets.get_mut::<tcp::Socket>(handle);
 
@@ -564,6 +588,7 @@ fn run_wg_event_loop(
                                 st.client_eof = true;
                                 sock.abort();
                                 remove_handle = Some(handle);
+                                release_port = Some(local_port);
                                 drop_stream = true;
                             }
                         }
@@ -600,6 +625,7 @@ fn run_wg_event_loop(
                             Ok(0) => {
                                 sock.abort();
                                 remove_handle = Some(handle);
+                                release_port = Some(local_port);
                                 drop_stream = true;
                             }
                             Ok(n) => {
@@ -610,6 +636,7 @@ fn run_wg_event_loop(
                             Err(_) => {
                                 sock.abort();
                                 remove_handle = Some(handle);
+                                release_port = Some(local_port);
                                 drop_stream = true;
                             }
                         }
@@ -621,6 +648,7 @@ fn run_wg_event_loop(
                         if !sock.is_active() || st.client_eof {
                             sock.close();
                             remove_handle = Some(handle);
+                            release_port = Some(local_port);
                             drop_stream = true;
                         }
                     }
@@ -630,6 +658,9 @@ fn run_wg_event_loop(
             if drop_stream {
                 if let Some(h) = remove_handle {
                     sockets.remove(h);
+                }
+                if let Some(p) = release_port {
+                    used_ports.remove(&p);
                 }
                 streams.swap_remove(idx);
             } else {
@@ -662,22 +693,33 @@ fn open_tcp_socket(
     ip: IpAddr,
     port: u16,
     next_port: &mut u16,
-) -> Option<SocketHandle> {
+    used_ports: &mut HashSet<u16>,
+) -> Option<(SocketHandle, u16)> {
+    let mut chosen = None;
+    for _ in 0..20_000 {
+        let cand = *next_port;
+        *next_port = if *next_port >= 60000 { 40000 } else { *next_port + 1 };
+        if !used_ports.contains(&cand) {
+            chosen = Some(cand);
+            break;
+        }
+    }
+    let local_port = chosen?;
+
     let rx = tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF]);
     let tx = tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUF]);
     let mut sock = tcp::Socket::new(rx, tx);
     sock.set_nagle_enabled(false);
     sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(20)));
-    let local_port = *next_port;
-    *next_port = if *next_port >= 60000 { 40000 } else { *next_port + 1 };
 
     let remote_ip = match ip {
-        IpAddr::V4(v4) => IpAddress::Ipv4(Ipv4Address::from(v4)),
-        IpAddr::V6(v6) => IpAddress::Ipv6(Ipv6Address::from(v6)),
+        IpAddr::V4(v4) => IpAddress::Ipv4(v4),
+        IpAddr::V6(v6) => IpAddress::Ipv6(v6),
     };
 
     if sock.connect(iface.context(), (remote_ip, port), local_port).is_ok() {
-        Some(sockets.add(sock))
+        used_ports.insert(local_port);
+        Some((sockets.add(sock), local_port))
     } else {
         None
     }
@@ -685,7 +727,7 @@ fn open_tcp_socket(
 
 fn smol_to_std_ip(ip: IpAddress) -> IpAddr {
     match ip {
-        IpAddress::Ipv4(v4) => IpAddr::V4(Ipv4Addr::from(v4)),
-        IpAddress::Ipv6(v6) => IpAddr::V6(Ipv6Addr::from(v6)),
+        IpAddress::Ipv4(v4) => IpAddr::V4(v4),
+        IpAddress::Ipv6(v6) => IpAddr::V6(v6),
     }
 }

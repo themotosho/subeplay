@@ -17,8 +17,10 @@ unsafe extern "C" fn on_mpv_render_update(cb_ctx: *mut c_void) {
     if cb_ctx.is_null() {
         return;
     }
-    let data = &*(cb_ctx as *const UpdateCallbackData);
-    data.egui_ctx.request_repaint();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let data = &*(cb_ctx as *const UpdateCallbackData);
+        data.egui_ctx.request_repaint();
+    }));
 }
 
 /// Renders libmpv frames into an isolated offscreen OpenGL FBO and blits them into
@@ -376,8 +378,15 @@ impl GlVideoRenderer {
         }
 
         // Blit our offscreen FBO into egui's target framebuffer using the exact egui clip rect.
-        let target_fbo = intermediate_fbo
-            .or_else(|| NonZeroU32::new(prev_draw_fbo as u32).map(glow::NativeFramebuffer));
+        let prev_draw_fbo_handle = u32::try_from(prev_draw_fbo)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .map(glow::NativeFramebuffer);
+        let prev_read_fbo_handle = u32::try_from(prev_read_fbo)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .map(glow::NativeFramebuffer);
+        let target_fbo = intermediate_fbo.or(prev_draw_fbo_handle);
 
         unsafe {
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
@@ -420,10 +429,8 @@ impl GlVideoRenderer {
             }
 
             // Restore all saved OpenGL state cleanly for egui_glow.
-            gl.bind_framebuffer(
-                glow::READ_FRAMEBUFFER,
-                NonZeroU32::new(prev_read_fbo as u32).map(glow::NativeFramebuffer),
-            );
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, prev_draw_fbo_handle);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, prev_read_fbo_handle);
             gl.viewport(
                 prev_viewport[0],
                 prev_viewport[1],
@@ -480,5 +487,13 @@ impl GlVideoRenderer {
                 }
             }
         }
+    }
+}
+
+impl Drop for GlVideoRenderer {
+    fn drop(&mut self) {
+        // Always detach and free mpv's render context before `callback_data` is dropped
+        // so libmpv's background thread can never invoke `on_mpv_render_update` on freed memory.
+        self.destroy(None);
     }
 }

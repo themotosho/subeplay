@@ -1,9 +1,10 @@
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WireGuardConfig {
     pub private_key: String,
     pub address_v4: Option<(Ipv4Addr, u8)>,
@@ -15,6 +16,26 @@ pub struct WireGuardConfig {
     pub endpoint: String,
     pub allowed_ips: String,
     pub persistent_keepalive: Option<u16>,
+}
+
+impl fmt::Debug for WireGuardConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireGuardConfig")
+            .field("private_key", &"<redacted>")
+            .field("address_v4", &self.address_v4)
+            .field("address_v6", &self.address_v6)
+            .field("dns", &self.dns)
+            .field("mtu", &self.mtu)
+            .field("peer_public_key", &self.peer_public_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .finish()
+    }
 }
 
 impl WireGuardConfig {
@@ -153,9 +174,7 @@ impl WireGuardConfig {
         if address_v4.is_none() && address_v6.is_none() {
             return Err("Missing [Interface] Address (IPv4 or IPv6)".to_string());
         }
-        if !endpoint.contains(':') {
-            return Err("Invalid [Peer] Endpoint (expected host:port)".to_string());
-        }
+        validate_endpoint(&endpoint)?;
 
         if dns.is_empty() {
             dns.push(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
@@ -204,6 +223,33 @@ pub fn decode_key_32(b64: &str) -> Result<[u8; 32], String> {
     Ok(arr)
 }
 
+fn validate_endpoint(endpoint: &str) -> Result<(), String> {
+    let ep = endpoint.trim();
+    if ep.is_empty() || ep.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid [Peer] Endpoint (contains whitespace or control characters)".to_string());
+    }
+    let (host, port_str) = if let Some(rest) = ep.strip_prefix('[') {
+        let end = rest
+            .find(']')
+            .ok_or_else(|| "Invalid IPv6 [Peer] Endpoint (missing ']')".to_string())?;
+        let host = &rest[..end];
+        let port = rest[end + 1..]
+            .strip_prefix(':')
+            .ok_or_else(|| "Invalid [Peer] Endpoint (expected [ipv6]:port)".to_string())?;
+        (host, port)
+    } else {
+        ep.rsplit_once(':')
+            .ok_or_else(|| "Invalid [Peer] Endpoint (expected host:port)".to_string())?
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "Invalid [Peer] Endpoint port".to_string())?;
+    if host.is_empty() || port == 0 {
+        return Err("Invalid [Peer] Endpoint (host and port 1-65535 required)".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +291,20 @@ PersistentKeepalive = 25
     #[test]
     fn rejects_missing_fields() {
         assert!(WireGuardConfig::parse("[Interface]\nAddress = 10.0.0.2/32\n").is_err());
+    }
+
+    #[test]
+    fn redacts_private_and_preshared_keys_in_debug() {
+        let key_a = base64::engine::general_purpose::STANDARD.encode([0xABu8; 32]);
+        let key_b = base64::engine::general_purpose::STANDARD.encode([0xCDu8; 32]);
+        let psk = base64::engine::general_purpose::STANDARD.encode([0xEFu8; 32]);
+        let conf = format!(
+            "[Interface]\nPrivateKey = {key_a}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {key_b}\nPresharedKey = {psk}\nEndpoint = 198.51.100.10:51820\n"
+        );
+        let parsed = WireGuardConfig::parse(&conf).unwrap();
+        let dbg = format!("{parsed:?}");
+        assert!(!dbg.contains(&key_a));
+        assert!(!dbg.contains(&psk));
+        assert!(dbg.contains("<redacted>"));
     }
 }

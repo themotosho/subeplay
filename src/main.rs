@@ -5,6 +5,7 @@ mod channels;
 mod dash_bridge;
 mod mpv;
 mod playlist;
+mod security;
 mod state;
 mod vpn;
 

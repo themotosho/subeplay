@@ -191,8 +191,7 @@ pub fn error_string(code: c_int) -> String {
 pub fn ensure_c_numeric_locale() {
     #[cfg(unix)]
     unsafe {
-        let c_locale = b"C\0".as_ptr() as *const c_char;
-        libc::setlocale(libc::LC_NUMERIC, c_locale);
+        libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
     }
 }
 
@@ -257,7 +256,10 @@ pub unsafe extern "C" fn gl_get_proc_address(
     static GLX_PROC: OnceLock<Option<GlxGetProc>> = OnceLock::new();
     let get_proc = *GLX_PROC.get_or_init(|| {
         for lib_name in [b"libGL.so.1\0".as_slice(), b"libEGL.so.1\0".as_slice()] {
-            let h = libc::dlopen(lib_name.as_ptr() as *const c_char, libc::RTLD_LAZY);
+            let h = libc::dlopen(
+                lib_name.as_ptr() as *const c_char,
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
             if !h.is_null() {
                 for sym_name in [
                     b"glXGetProcAddressARB\0".as_slice(),

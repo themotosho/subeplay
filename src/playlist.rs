@@ -140,17 +140,12 @@ fn infer_title(uri: &str, kind: MediaKind) -> String {
     uri.to_string()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LoopMode {
+    #[default]
     Off,
     RepeatAll,
     RepeatOne,
-}
-
-impl Default for LoopMode {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 impl LoopMode {

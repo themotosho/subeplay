@@ -1,8 +1,13 @@
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::security;
+
+const MAX_FEED_BYTES: u64 = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedChannel {
@@ -28,7 +33,9 @@ pub struct FeedChannel {
 impl FeedChannel {
     pub fn flag(&self) -> String {
         match self.country_code.as_deref() {
-            Some(code) if code.len() == 2 => crate::vpn::expressvpn::country_code_to_flag(code),
+            Some(code) if code.len() == 2 && code.is_ascii() => {
+                crate::vpn::expressvpn::country_code_to_flag(code)
+            }
             _ => "🌍".to_string(),
         }
     }
@@ -93,10 +100,8 @@ pub fn probe_feed_channels(
         }
         let agent = builder.build();
         let mut req = agent.get(trimmed);
-        if let Some(ua) = user_agent {
-            if !ua.trim().is_empty() {
-                req = req.set("User-Agent", ua.trim());
-            }
+        if let Some(ua) = user_agent.and_then(security::sanitize_http_header_value) {
+            req = req.set("User-Agent", &ua);
         }
         let resp = req.call().map_err(|e| format!("Feed fetch failed: {e}"))?;
 
@@ -117,8 +122,10 @@ pub fn probe_feed_channels(
         // Cap read to 24 MiB so large global IPTV lists (e.g. iptv-org index.m3u) load cleanly.
         let mut reader = resp.into_reader();
         let mut buf = Vec::new();
-        let max_bytes = 24 * 1024 * 1024;
-        std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, max_bytes), &mut buf)
+        reader
+            .by_ref()
+            .take(MAX_FEED_BYTES)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("Failed reading feed: {e}"))?;
         String::from_utf8_lossy(&buf).into_owned()
     } else {
@@ -126,7 +133,13 @@ pub fn probe_feed_channels(
         if !path.is_file() {
             return Ok(None);
         }
-        let bytes = fs::read(path).map_err(|e| format!("Failed reading playlist file: {e}"))?;
+        let mut file =
+            File::open(path).map_err(|e| format!("Failed reading playlist file: {e}"))?;
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(MAX_FEED_BYTES)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed reading playlist file: {e}"))?;
         String::from_utf8_lossy(&bytes).into_owned()
     };
 
@@ -211,15 +224,15 @@ pub fn parse_m3u_channels(content: &str, base_url: Option<&str>) -> Option<Vec<F
                 infer_channel_country(explicit_country.as_deref(), tvg_id.as_deref(), base_url);
             let user_agent = extract_m3u_attr(attrs_part, "http-user-agent")
                 .or_else(|| extract_m3u_attr(attrs_part, "user-agent"))
-                .filter(|s| !s.is_empty());
+                .and_then(|s| security::sanitize_http_header_value(&s));
             let referrer = extract_m3u_attr(attrs_part, "http-referrer")
                 .or_else(|| extract_m3u_attr(attrs_part, "http-referer"))
                 .or_else(|| extract_m3u_attr(attrs_part, "referrer"))
                 .or_else(|| extract_m3u_attr(attrs_part, "referer"))
-                .filter(|s| !s.is_empty());
+                .and_then(|s| security::sanitize_http_url_header(&s));
             let origin = extract_m3u_attr(attrs_part, "http-origin")
                 .or_else(|| extract_m3u_attr(attrs_part, "origin"))
-                .filter(|s| !s.is_empty());
+                .and_then(|s| security::sanitize_http_url_header(&s));
             let fallback_name = extract_m3u_attr(attrs_part, "tvg-name").unwrap_or_default();
             let name = if !display_name.is_empty() {
                 display_name
@@ -272,11 +285,21 @@ pub fn parse_m3u_channels(content: &str, base_url: Option<&str>) -> Option<Vec<F
                         origin: None,
                     });
                     match k.trim().to_ascii_lowercase().as_str() {
-                        "http-user-agent" | "user-agent" => meta.user_agent = Some(val),
-                        "http-referrer" | "http-referer" | "referrer" | "referer" => {
-                            meta.referrer = Some(val)
+                        "http-user-agent" | "user-agent" => {
+                            if let Some(clean) = security::sanitize_http_header_value(&val) {
+                                meta.user_agent = Some(clean);
+                            }
                         }
-                        "http-origin" | "origin" => meta.origin = Some(val),
+                        "http-referrer" | "http-referer" | "referrer" | "referer" => {
+                            if let Some(clean) = security::sanitize_http_url_header(&val) {
+                                meta.referrer = Some(clean);
+                            }
+                        }
+                        "http-origin" | "origin" => {
+                            if let Some(clean) = security::sanitize_http_url_header(&val) {
+                                meta.origin = Some(clean);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -290,6 +313,11 @@ pub fn parse_m3u_channels(content: &str, base_url: Option<&str>) -> Option<Vec<F
 
         let (raw_url, pipe_ua, pipe_ref, pipe_origin) = split_pipe_headers(line);
         let resolved_url = resolve_url(raw_url, base_url);
+        let is_remote = base_url.is_some();
+        if !is_allowed_channel_url(&resolved_url, is_remote) {
+            pending_meta = None;
+            continue;
+        }
         if let Some(meta) = pending_meta.take() {
             channels.push(FeedChannel {
                 number: meta.number,
@@ -357,11 +385,15 @@ pub fn parse_pls_channels(content: &str, base_url: Option<&str>) -> Option<Vec<F
         }
     }
 
+    let is_remote = base_url.is_some();
     let channels: Vec<FeedChannel> = urls
         .into_iter()
-        .map(|(n, url)| {
+        .filter_map(|(n, url)| {
             let (clean_url, ua, referrer, origin) = split_pipe_headers(&url);
-            FeedChannel {
+            if !is_allowed_channel_url(clean_url, is_remote) {
+                return None;
+            }
+            Some(FeedChannel {
                 number: Some(n.to_string()),
                 name: titles
                     .remove(&n)
@@ -376,7 +408,7 @@ pub fn parse_pls_channels(content: &str, base_url: Option<&str>) -> Option<Vec<F
                 user_agent: ua,
                 referrer,
                 origin,
-            }
+            })
         })
         .collect();
 
@@ -404,20 +436,52 @@ fn split_extinf(rest: &str) -> (&str, String) {
     (rest, String::new())
 }
 
-fn extract_m3u_attr(attrs: &str, key: &str) -> Option<String> {
-    let lower = attrs.to_ascii_lowercase();
-    let needle = format!("{}=", key.to_ascii_lowercase());
-    let start = lower.find(&needle)? + needle.len();
-    let tail = &attrs[start..];
-    if let Some(after_quote) = tail.strip_prefix('"') {
-        let end = after_quote.find('"')?;
-        Some(after_quote[..end].trim().to_string())
-    } else {
-        let end = tail
-            .find(|c: char| c.is_whitespace() || c == ',')
-            .unwrap_or(tail.len());
-        Some(tail[..end].trim().to_string())
+fn is_allowed_channel_url(url: &str, is_remote_playlist: bool) -> bool {
+    if security::is_dangerous_mpv_uri(url) {
+        return false;
     }
+    if is_remote_playlist {
+        security::is_safe_network_stream_url(url)
+    } else {
+        !url.trim().is_empty()
+    }
+}
+
+fn extract_m3u_attr(attrs: &str, key: &str) -> Option<String> {
+    let key_lower = key.to_ascii_lowercase();
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes {
+            let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b',';
+            if at_boundary && attrs[i..].len() > key_lower.len() {
+                let candidate_end = i + key_lower.len();
+                if attrs.is_char_boundary(candidate_end)
+                    && attrs[i..candidate_end].eq_ignore_ascii_case(&key_lower)
+                    && bytes.get(candidate_end) == Some(&b'=')
+                {
+                    let tail = &attrs[candidate_end + 1..];
+                    if let Some(after_quote) = tail.strip_prefix('"') {
+                        let end = after_quote.find('"')?;
+                        return Some(after_quote[..end].trim().to_string());
+                    } else {
+                        let end = tail
+                            .find(|c: char| c.is_whitespace() || c == ',')
+                            .unwrap_or(tail.len());
+                        return Some(tail[..end].trim().to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Parse Kodi/VLC pipe-appended stream headers (`https://.../live.m3u8|User-Agent=...&Referer=...`).
@@ -437,9 +501,15 @@ fn split_pipe_headers(line: &str) -> (&str, Option<String>, Option<String>, Opti
             continue;
         }
         match k.trim().to_ascii_lowercase().as_str() {
-            "user-agent" | "http-user-agent" => ua = Some(val),
-            "referer" | "referrer" | "http-referer" | "http-referrer" => referrer = Some(val),
-            "origin" | "http-origin" => origin = Some(val),
+            "user-agent" | "http-user-agent" => {
+                ua = security::sanitize_http_header_value(&val);
+            }
+            "referer" | "referrer" | "http-referer" | "http-referrer" => {
+                referrer = security::sanitize_http_url_header(&val);
+            }
+            "origin" | "http-origin" => {
+                origin = security::sanitize_http_url_header(&val);
+            }
             _ => {}
         }
     }
@@ -845,5 +915,32 @@ https://live.example.com/news.m3u8
         assert_eq!(channels.len(), 2);
         assert_eq!(channels[0].name, "Chill FM");
         assert_eq!(channels[1].name, "Jazz HD");
+    }
+
+    #[test]
+    fn blocks_unsafe_schemes_and_header_injection_in_remote_playlists() {
+        let m3u = r#"#EXTM3U
+#EXTINF:-1,Local File Exfil
+file:///etc/passwd
+#EXTINF:-1,EDL Exploit
+edl://%10%secret.mkv
+#EXTINF:-1,Device Capture
+avdevice://avfoundation:0
+#EXTINF:-1 http-origin="https://ok.example/,Cookie: leaked=1",Safe Channel 1
+https://live.example.com/one.m3u8|User-Agent=Good%0D%0AX-Bad%3A%201&Referer=file%3A%2F%2F%2Fetc%2Fpasswd
+#EXTINF:-1,Safe Channel 2
+https://live.example.com/two.m3u8
+"#;
+        let channels = parse_m3u_channels(m3u, Some("https://untrusted.example/list.m3u"))
+            .expect("should keep only safe channels");
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].url, "https://live.example.com/one.m3u8");
+        assert_eq!(channels[0].origin, None);
+        assert_eq!(channels[0].referrer, None);
+        assert!(channels[0]
+            .user_agent
+            .as_deref()
+            .is_some_and(|ua| !ua.contains('\r') && !ua.contains('\n')));
+        assert_eq!(channels[1].url, "https://live.example.com/two.m3u8");
     }
 }

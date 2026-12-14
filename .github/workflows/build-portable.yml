@@ -6,6 +6,9 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 jobs:
   package-macos:
     strategy:
@@ -20,10 +23,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Install mpv & pkg-config
         run: brew install mpv pkg-config
-      - name: Run unit tests
-        run: cargo test
+      - name: Run unit tests & lints
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
       - name: Build self-contained macOS portable .app & .zip
         run: bash scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
@@ -36,24 +43,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Download libmpv Windows dev package
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $release = Invoke-RestMethod "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
           $asset = $release.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-\d+.*\.7z$" } | Select-Object -First 1
+          if (-not $asset -or -not $asset.browser_download_url.StartsWith("https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/")) {
+            throw "Failed to locate trusted mpv-dev-x86_64 release asset from shinchiro/mpv-winbuild-cmake"
+          }
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv-dev.7z
           7z x mpv-dev.7z -olibs\windows -y
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed with exit code $LASTEXITCODE" }
           if (-not (Test-Path libs\windows\mpv.lib) -and (Test-Path libs\windows\mpv.def)) {
             $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
             $vsPath = & $vswhere -latest -property installationPath
             $libExe = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe" | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $libExe) { throw "MSVC lib.exe not found" }
             & $libExe /def:libs\windows\mpv.def /machine:x64 /out:libs\windows\mpv.lib
+            if ($LASTEXITCODE -ne 0) { throw "lib.exe failed with exit code $LASTEXITCODE" }
           }
-      - name: Run unit tests & build portable Windows zip
+      - name: Run unit tests, lints & build portable Windows zip
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $env:MPV_LIB_DIR = "$PWD\libs\windows"
           cargo test
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
           .\scripts\package-windows.ps1 -MpvLibDir "$PWD\libs\windows"
       - uses: actions/upload-artifact@v4
         with:
@@ -65,12 +85,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Install libmpv & build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libmpv-dev pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
-      - name: Run unit tests
-        run: cargo test
+      - name: Run unit tests & lints
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
       - name: Build portable Linux tar.gz
         run: bash scripts/package-linux.sh
       - uses: actions/upload-artifact@v4

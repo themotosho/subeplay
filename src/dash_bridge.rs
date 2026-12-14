@@ -1,12 +1,21 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::mpv::StreamHeaders;
+use crate::security;
+
+const MAX_MPD_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_REQ_LINE_BYTES: u64 = 8 * 1024;
+const MAX_CONCURRENT_CLIENTS: usize = 32;
+const MAX_SEGMENTS_PER_TRACK: usize = 4096;
+const MAX_FORMAT_WIDTH: usize = 32;
+const MAX_PROXY_SEGMENTS: usize = 2048;
 
 /// Returns true if a stream URI points to an MPEG-DASH `.mpd` manifest.
 pub fn is_dash_mpd_url(uri: &str) -> bool {
@@ -22,11 +31,38 @@ pub fn is_dash_mpd_url(uri: &str) -> bool {
 }
 
 struct BridgeCache {
-    fetched_at: Instant,
+    fetched_at: Option<Instant>,
     parsed: Option<ParsedMpd>,
     last_error: Option<String>,
     /// Monotonic media-sequence tracker per track key so live playlists increment cleanly.
     seq_maps: HashMap<String, SequenceTracker>,
+    /// Allowlisted remote init/segment URLs parsed from the active MPD (used when proxying
+    /// media segments through a local VPN bridge so zero traffic bypasses the VPN).
+    next_seg_id: u64,
+    url_to_seg_id: HashMap<String, u64>,
+    seg_id_to_url: HashMap<u64, String>,
+}
+
+impl BridgeCache {
+    fn register_segment_url(&mut self, remote_url: &str) -> u64 {
+        if let Some(&id) = self.url_to_seg_id.get(remote_url) {
+            return id;
+        }
+        let id = self.next_seg_id;
+        self.next_seg_id = self.next_seg_id.saturating_add(1);
+        self.url_to_seg_id.insert(remote_url.to_string(), id);
+        self.seg_id_to_url.insert(id, remote_url.to_string());
+        if self.seg_id_to_url.len() > MAX_PROXY_SEGMENTS {
+            let cutoff = self.next_seg_id.saturating_sub((MAX_PROXY_SEGMENTS / 2) as u64);
+            self.seg_id_to_url.retain(|&k, _| k >= cutoff);
+            self.url_to_seg_id.retain(|_, &mut v| v >= cutoff);
+        }
+        id
+    }
+
+    fn lookup_segment_url(&self, id: u64) -> Option<String> {
+        self.seg_id_to_url.get(&id).cloned()
+    }
 }
 
 #[derive(Default)]
@@ -41,7 +77,7 @@ impl SequenceTracker {
             return s;
         }
         let s = self.next_seq;
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.saturating_add(1);
         self.time_to_seq.insert(key, s);
         // Bound map size for long-running live streams.
         if self.time_to_seq.len() > 2048 {
@@ -52,10 +88,21 @@ impl SequenceTracker {
     }
 }
 
+struct ActiveClientGuard(Arc<AtomicUsize>);
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Lightweight local HTTP server that translates live & VOD MPEG-DASH (`.mpd`)
 /// manifests into HLS v7 (`#EXT-X-MAP`) playlists on the fly so `libmpv` can
 /// play fMP4 DASH streams natively with full hardware acceleration, even when
 /// FFmpeg was built without `--enable-libxml2` / `dash`.
+///
+/// Endpoints are scoped under a per-session CSPRNG path token (`/<token>/...`), and
+/// when a local VPN proxy is active, both manifests and media segments are proxied
+/// through the bridge so zero DASH traffic can leak around the VPN.
 pub struct DashToHlsBridge {
     master_url: String,
     stop: Arc<AtomicBool>,
@@ -68,6 +115,16 @@ impl DashToHlsBridge {
         headers: StreamHeaders,
         proxy_url: Option<String>,
     ) -> Result<Self, String> {
+        if !security::is_safe_http_url(&mpd_url) {
+            return Err("DASH bridge only supports valid http:// or https:// MPD URLs".to_string());
+        }
+        if let Some(ref p) = proxy_url {
+            if !p.trim().is_empty() {
+                security::validate_proxy_url(p)?;
+            }
+        }
+
+        let token = security::random_hex_token(16)?;
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Failed to bind local DASH bridge: {e}"))?;
         let addr = listener
@@ -79,26 +136,54 @@ impl DashToHlsBridge {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let active_clients = Arc::new(AtomicUsize::new(0));
         let cache = Arc::new(Mutex::new(BridgeCache {
-            fetched_at: Instant::now() - Duration::from_secs(60),
+            fetched_at: None,
             parsed: None,
             last_error: None,
             seq_maps: HashMap::new(),
+            next_seg_id: 1,
+            url_to_seg_id: HashMap::new(),
+            seg_id_to_url: HashMap::new(),
         }));
 
+        let token_bg = token.clone();
         let handle = thread::Builder::new()
             .name("aeonflux-dash-bridge".to_string())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((mut stream, _)) => {
+                            let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_CONCURRENT_CLIENTS {
+                                active_clients.fetch_sub(1, Ordering::AcqRel);
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            }
+                            let guard = ActiveClientGuard(Arc::clone(&active_clients));
                             let url_c = mpd_url.clone();
                             let headers_c = headers.clone();
                             let proxy_c = proxy_url.clone();
+                            let token_c = token_bg.clone();
                             let cache_c = Arc::clone(&cache);
-                            thread::spawn(move || {
-                                handle_http_client(stream, &url_c, &headers_c, proxy_c.as_deref(), &cache_c);
-                            });
+                            let spawn_res = thread::Builder::new()
+                                .name("aeonflux-dash-req".to_string())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    handle_http_client(
+                                        stream,
+                                        &token_c,
+                                        &url_c,
+                                        &headers_c,
+                                        proxy_c.as_deref(),
+                                        &cache_c,
+                                    );
+                                });
+                            if spawn_res.is_err() {
+                                // `guard` was moved into the closure only on Ok; on Err it drops automatically.
+                            }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
@@ -110,7 +195,7 @@ impl DashToHlsBridge {
             .map_err(|e| format!("Failed to spawn DASH bridge thread: {e}"))?;
 
         Ok(Self {
-            master_url: format!("http://127.0.0.1:{}/master.m3u8", addr.port()),
+            master_url: format!("http://127.0.0.1:{}/{token}/master.m3u8", addr.port()),
             stop,
             handle: Some(handle),
         })
@@ -137,8 +222,19 @@ impl Drop for DashToHlsBridge {
     }
 }
 
+fn strip_auth_prefix<'a>(path: &'a str, expected_token: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix('/')?;
+    let (tok, sub) = rest.split_once('/')?;
+    if security::constant_time_eq(tok.as_bytes(), expected_token.as_bytes()) {
+        Some(sub)
+    } else {
+        None
+    }
+}
+
 fn handle_http_client(
     mut stream: std::net::TcpStream,
+    token: &str,
     mpd_url: &str,
     headers: &StreamHeaders,
     proxy_url: Option<&str>,
@@ -146,24 +242,67 @@ fn handle_http_client(
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let req_line = {
         let mut reader = BufReader::new(&stream);
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
+        if reader.by_ref().take(MAX_REQ_LINE_BYTES).read_line(&mut line).is_err() {
             return;
         }
         line
     };
 
-    let path = req_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("/master.m3u8")
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        let _ = stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+
+    let raw_path = parts
+        .next()
+        .unwrap_or("")
         .split('?')
         .next()
-        .unwrap_or("/master.m3u8");
+        .unwrap_or("");
+
+    let Some(subpath) = strip_auth_prefix(raw_path, token) else {
+        let _ = stream.write_all(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    };
+
+    let proxy_segments = proxy_url.is_some_and(|p| !p.trim().is_empty());
+
+    // Serve allowlisted proxied media segments when routing through a local VPN bridge.
+    if let Some(id_str) = subpath.strip_prefix("seg/") {
+        let seg_id = match id_str.parse::<u64>() {
+            Ok(id) => id,
+            Err(_) => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            }
+        };
+        let remote_url = {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.lookup_segment_url(seg_id)
+        };
+        let Some(remote_url) = remote_url else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        };
+        serve_proxied_segment(&mut stream, &remote_url, headers, proxy_url, is_head);
+        return;
+    }
 
     let parsed = match get_or_refresh_mpd(mpd_url, headers, proxy_url, cache) {
         Ok(mpd) => mpd,
@@ -176,40 +315,51 @@ fn handle_http_client(
                 "502 Bad Gateway"
             };
             let body = format!("# DASH bridge error: {err}\n");
-            let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            let resp_head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(resp_head.as_bytes());
+            if !is_head {
+                let _ = stream.write_all(body.as_bytes());
+            }
             return;
         }
     };
 
-    let body = if path == "/master.m3u8" || path == "/" {
+    let body = if subpath == "master.m3u8" || subpath.is_empty() {
         render_master_playlist(&parsed)
-    } else if path == "/audio.m3u8" {
+    } else if subpath == "audio.m3u8" {
         if let Some(audio) = parsed.audio_tracks.first() {
-            let mut guard = cache.lock().unwrap();
-            let tracker = guard
-                .seq_maps
-                .entry(format!("audio:{}", audio.rep_id))
-                .or_default();
-            render_media_playlist(audio, parsed.is_live, tracker)
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            render_media_playlist_with_cache(
+                audio,
+                parsed.is_live,
+                &format!("audio:{}", audio.rep_id),
+                proxy_segments,
+                &mut guard,
+            )
         } else {
             String::new()
         }
-    } else if let Some(rest) = path.strip_prefix("/video_") {
+    } else if let Some(rest) = subpath.strip_prefix("video_") {
         let idx = rest
             .strip_suffix(".m3u8")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
-        if let Some(video) = parsed.video_tracks.get(idx).or_else(|| parsed.video_tracks.first()) {
-            let mut guard = cache.lock().unwrap();
-            let tracker = guard
-                .seq_maps
-                .entry(format!("video:{}", video.rep_id))
-                .or_default();
-            render_media_playlist(video, parsed.is_live, tracker)
+        if let Some(video) = parsed
+            .video_tracks
+            .get(idx)
+            .or_else(|| parsed.video_tracks.first())
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            render_media_playlist_with_cache(
+                video,
+                parsed.is_live,
+                &format!("video:{}", video.rep_id),
+                proxy_segments,
+                &mut guard,
+            )
         } else {
             String::new()
         }
@@ -225,11 +375,103 @@ fn handle_http_client(
         return;
     }
 
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let resp_head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.write_all(resp_head.as_bytes());
+    if !is_head {
+        let _ = stream.write_all(body.as_bytes());
+    }
+}
+
+fn build_ureq_agent(proxy_url: Option<&str>, read_timeout_secs: u64) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(read_timeout_secs));
+    if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        // Never silently fall back to a direct unproxied connection if proxy creation fails!
+        let proxy = ureq::Proxy::new(p).map_err(|e| format!("Invalid VPN proxy: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build())
+}
+
+fn apply_sanitized_headers(mut req: ureq::Request, headers: &StreamHeaders) -> ureq::Request {
+    let ua = headers
+        .user_agent
+        .as_deref()
+        .and_then(security::sanitize_http_header_value)
+        .unwrap_or_else(|| crate::mpv::player::DEFAULT_BROWSER_USER_AGENT.to_string());
+    req = req.set("User-Agent", &ua);
+    if let Some(r) = headers
+        .referrer
+        .as_deref()
+        .and_then(security::sanitize_http_url_header)
+    {
+        req = req.set("Referer", &r);
+    }
+    if let Some(o) = headers
+        .origin
+        .as_deref()
+        .and_then(security::sanitize_http_url_header)
+    {
+        req = req.set("Origin", &o);
+    }
+    req
+}
+
+fn serve_proxied_segment(
+    stream: &mut std::net::TcpStream,
+    remote_url: &str,
+    headers: &StreamHeaders,
+    proxy_url: Option<&str>,
+    is_head: bool,
+) {
+    let agent = match build_ureq_agent(proxy_url, 15) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+    };
+    let req = apply_sanitized_headers(agent.get(remote_url), headers);
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+    };
+    let ct = resp
+        .header("Content-Type")
+        .and_then(security::sanitize_http_header_value)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let mut reader = resp.into_reader();
+    let mut buf = Vec::new();
+    if reader
+        .by_ref()
+        .take(MAX_SEGMENT_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        let _ = stream.write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        buf.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    if !is_head {
+        let _ = stream.write_all(&buf);
+    }
 }
 
 fn get_or_refresh_mpd(
@@ -239,8 +481,11 @@ fn get_or_refresh_mpd(
     cache: &Arc<Mutex<BridgeCache>>,
 ) -> Result<ParsedMpd, String> {
     {
-        let guard = cache.lock().unwrap();
-        if guard.fetched_at.elapsed() < Duration::from_millis(750) {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .fetched_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(750))
+        {
             if let Some(ref parsed) = guard.parsed {
                 return Ok(parsed.clone());
             }
@@ -251,8 +496,8 @@ fn get_or_refresh_mpd(
     }
 
     let fetched = fetch_and_parse_mpd(mpd_url, headers, proxy_url);
-    let mut guard = cache.lock().unwrap();
-    guard.fetched_at = Instant::now();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.fetched_at = Some(Instant::now());
     match fetched {
         Ok(parsed) => {
             guard.parsed = Some(parsed.clone());
@@ -275,39 +520,22 @@ fn fetch_and_parse_mpd(
     headers: &StreamHeaders,
     proxy_url: Option<&str>,
 ) -> Result<ParsedMpd, String> {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(10));
-    if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(proxy) = ureq::Proxy::new(p) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    let agent = builder.build();
-    let mut req = agent.get(mpd_url);
-    let ua = headers
-        .user_agent
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(crate::mpv::player::DEFAULT_BROWSER_USER_AGENT);
-    req = req.set("User-Agent", ua);
-    if let Some(ref r) = headers.referrer {
-        if !r.trim().is_empty() {
-            req = req.set("Referer", r.trim());
-        }
-    }
-    if let Some(ref o) = headers.origin {
-        if !o.trim().is_empty() {
-            req = req.set("Origin", o.trim());
-        }
-    }
+    let agent = build_ureq_agent(proxy_url, 10)?;
+    let req = apply_sanitized_headers(agent.get(mpd_url), headers);
 
     let resp = req.call().map_err(|e| format!("MPD fetch failed: {e}"))?;
     let final_url = resp.get_url().to_string();
-    let xml = resp
-        .into_string()
+    if !security::is_safe_http_url(&final_url) {
+        return Err("MPD redirect led to an unsupported URL scheme".to_string());
+    }
+    let mut reader = resp.into_reader();
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_MPD_BYTES)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("Failed reading MPD body: {e}"))?;
+    let xml = String::from_utf8_lossy(&buf);
 
     parse_mpd_xml(&xml, &final_url)
 }
@@ -347,6 +575,16 @@ struct SegmentTemplateSpec {
     initialization: Option<String>,
     media: Option<String>,
     timeline: Vec<(Option<u64>, u64, i64)>, // (t, d, r)
+}
+
+struct SegmentBuildCtx<'a> {
+    base_url: &'a str,
+    rep_id: &'a str,
+    bandwidth: u64,
+    is_live: bool,
+    avail_start_secs: Option<f64>,
+    period_start_secs: f64,
+    time_shift_secs: f64,
 }
 
 pub fn parse_mpd_xml(xml: &str, mpd_url: &str) -> Result<ParsedMpd, String> {
@@ -389,14 +627,18 @@ pub fn parse_mpd_xml(xml: &str, mpd_url: &str) -> Result<ParsedMpd, String> {
     let mut has_drm = false;
 
     for aset in extract_elements(&period_xml, "AdaptationSet") {
-        if aset.contains("ContentProtection") && (aset.contains("cenc") || aset.contains("edef8ba9") || aset.contains("9a04f079")) {
+        if aset.contains("ContentProtection")
+            && (aset.contains("cenc")
+                || aset.contains("edef8ba9")
+                || aset.contains("9a04f079"))
+        {
             has_drm = true;
         }
         let aset_open = extract_open_tag(&aset, "AdaptationSet").unwrap_or_default();
         let aset_mime = get_xml_attr(&aset_open, "mimeType").unwrap_or_default();
         let aset_content = get_xml_attr(&aset_open, "contentType").unwrap_or_default();
-        let aset_lang = get_xml_attr(&aset_open, "lang");
-        let aset_codecs = get_xml_attr(&aset_open, "codecs");
+        let aset_lang = get_xml_attr(&aset_open, "lang").and_then(|s| sanitize_hls_attr(&s));
+        let aset_codecs = get_xml_attr(&aset_open, "codecs").and_then(|s| sanitize_hls_attr(&s));
         let aset_base = resolve_base_url(&period_base, extract_direct_base_url(&aset).as_deref());
 
         let aset_tmpl = extract_segment_template(&aset);
@@ -410,7 +652,9 @@ pub fn parse_mpd_xml(xml: &str, mpd_url: &str) -> Result<ParsedMpd, String> {
             let width = get_xml_attr(&rep_open, "width").and_then(|s| s.parse::<u32>().ok());
             let height = get_xml_attr(&rep_open, "height").and_then(|s| s.parse::<u32>().ok());
             let mime = get_xml_attr(&rep_open, "mimeType").unwrap_or_else(|| aset_mime.clone());
-            let codecs = get_xml_attr(&rep_open, "codecs").or_else(|| aset_codecs.clone());
+            let codecs = get_xml_attr(&rep_open, "codecs")
+                .and_then(|s| sanitize_hls_attr(&s))
+                .or_else(|| aset_codecs.clone());
             let rep_base =
                 resolve_base_url(&aset_base, extract_direct_base_url(&rep).as_deref());
 
@@ -428,21 +672,22 @@ pub fn parse_mpd_xml(xml: &str, mpd_url: &str) -> Result<ParsedMpd, String> {
                 continue;
             };
 
-            let init_url = tmpl.initialization.as_deref().map(|init| {
+            let init_url = tmpl.initialization.as_deref().and_then(|init| {
                 let expanded = expand_dash_template(init, &rep_id, bandwidth, None, None);
-                resolve_segment_url(&rep_base, &expanded)
+                let resolved = resolve_segment_url(&rep_base, &expanded);
+                security::is_safe_http_url(&resolved).then_some(resolved)
             });
 
-            let (segments, explicit_start_seq) = build_segments(
-                &tmpl,
-                &rep_base,
-                &rep_id,
+            let build_ctx = SegmentBuildCtx {
+                base_url: &rep_base,
+                rep_id: &rep_id,
                 bandwidth,
                 is_live,
-                avail_start,
+                avail_start_secs: avail_start,
                 period_start_secs,
                 time_shift_secs,
-            );
+            };
+            let (segments, explicit_start_seq) = build_segments(&tmpl, &build_ctx);
             if segments.is_empty() {
                 continue;
             }
@@ -467,8 +712,8 @@ pub fn parse_mpd_xml(xml: &str, mpd_url: &str) -> Result<ParsedMpd, String> {
     }
 
     // Sort highest quality first so libmpv picks the crispest stream automatically.
-    video_tracks.sort_by(|a, b| b.bandwidth.cmp(&a.bandwidth));
-    audio_tracks.sort_by(|a, b| b.bandwidth.cmp(&a.bandwidth));
+    video_tracks.sort_by_key(|t| std::cmp::Reverse(t.bandwidth));
+    audio_tracks.sort_by_key(|t| std::cmp::Reverse(t.bandwidth));
 
     if video_tracks.is_empty() && audio_tracks.is_empty() {
         if has_drm {
@@ -484,15 +729,23 @@ pub fn parse_mpd_xml(xml: &str, mpd_url: &str) -> Result<ParsedMpd, String> {
     })
 }
 
+fn sanitize_hls_attr(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ','))
+        .take(128)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 fn build_segments(
     tmpl: &SegmentTemplateSpec,
-    base_url: &str,
-    rep_id: &str,
-    bandwidth: u64,
-    is_live: bool,
-    avail_start_secs: Option<f64>,
-    period_start_secs: f64,
-    time_shift_secs: f64,
+    ctx: &SegmentBuildCtx<'_>,
 ) -> (Vec<DashSegment>, Option<u64>) {
     let Some(media_pattern) = tmpl.media.as_deref() else {
         return (Vec::new(), None);
@@ -507,62 +760,86 @@ fn build_segments(
             if let Some(t) = t_opt {
                 cur_time = *t;
             }
-            let repeat_count: u64 = if *r < 0 { 1 } else { (*r as u64).saturating_add(1) };
+            // Cap repeat count to protect against malicious/corrupt manifests causing OOM/CPU DoS.
+            let repeat_count: usize = if *r < 0 {
+                1
+            } else {
+                ((*r as u64).saturating_add(1)).min(MAX_SEGMENTS_PER_TRACK as u64) as usize
+            };
             for _ in 0..repeat_count {
+                if segments.len() >= MAX_SEGMENTS_PER_TRACK {
+                    break;
+                }
                 let expanded = expand_dash_template(
                     media_pattern,
-                    rep_id,
-                    bandwidth,
+                    ctx.rep_id,
+                    ctx.bandwidth,
                     Some(seg_num),
                     Some(cur_time),
                 );
-                segments.push(DashSegment {
-                    seq_key: cur_time,
-                    duration_secs: (*d as f64 / timescale).max(0.2),
-                    url: resolve_segment_url(base_url, &expanded),
-                });
+                let resolved = resolve_segment_url(ctx.base_url, &expanded);
+                if security::is_safe_http_url(&resolved) {
+                    segments.push(DashSegment {
+                        seq_key: cur_time,
+                        duration_secs: (*d as f64 / timescale).max(0.2),
+                        url: resolved,
+                    });
+                }
                 cur_time = cur_time.saturating_add(*d);
                 seg_num = seg_num.saturating_add(1);
             }
+            if segments.len() >= MAX_SEGMENTS_PER_TRACK {
+                break;
+            }
         }
         // Keep the trailing live window (~10 segments) so libmpv joins near the live edge quickly.
-        if is_live && segments.len() > 10 {
+        if ctx.is_live && segments.len() > 10 {
             let drain_n = segments.len() - 10;
             segments.drain(0..drain_n);
         }
         (segments, None)
     } else if let Some(dur) = tmpl.duration {
         let seg_dur = (dur as f64 / timescale).max(0.2);
-        if is_live {
+        if ctx.is_live {
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0);
-            let elapsed = (now_secs - avail_start_secs.unwrap_or(0.0) - period_start_secs).max(0.0);
+            let elapsed =
+                (now_secs - ctx.avail_start_secs.unwrap_or(0.0) - ctx.period_start_secs).max(0.0);
             let latest_offset = (elapsed / seg_dur).floor() as u64;
-            let live_edge = tmpl.start_number.saturating_add(latest_offset).saturating_sub(2);
-            let window_count = ((time_shift_secs / seg_dur).floor() as u64).clamp(4, 10);
+            let live_edge = tmpl
+                .start_number
+                .saturating_add(latest_offset)
+                .saturating_sub(2);
+            let window_count = ((ctx.time_shift_secs / seg_dur).floor() as u64).clamp(4, 10);
             let first = live_edge.saturating_sub(window_count);
             for n in first..=live_edge {
                 let expanded =
-                    expand_dash_template(media_pattern, rep_id, bandwidth, Some(n), None);
-                segments.push(DashSegment {
-                    seq_key: n,
-                    duration_secs: seg_dur,
-                    url: resolve_segment_url(base_url, &expanded),
-                });
+                    expand_dash_template(media_pattern, ctx.rep_id, ctx.bandwidth, Some(n), None);
+                let resolved = resolve_segment_url(ctx.base_url, &expanded);
+                if security::is_safe_http_url(&resolved) {
+                    segments.push(DashSegment {
+                        seq_key: n,
+                        duration_secs: seg_dur,
+                        url: resolved,
+                    });
+                }
             }
             (segments, Some(first))
         } else {
             for i in 0..10 {
-                let n = tmpl.start_number + i;
+                let n = tmpl.start_number.saturating_add(i);
                 let expanded =
-                    expand_dash_template(media_pattern, rep_id, bandwidth, Some(n), None);
-                segments.push(DashSegment {
-                    seq_key: n,
-                    duration_secs: seg_dur,
-                    url: resolve_segment_url(base_url, &expanded),
-                });
+                    expand_dash_template(media_pattern, ctx.rep_id, ctx.bandwidth, Some(n), None);
+                let resolved = resolve_segment_url(ctx.base_url, &expanded);
+                if security::is_safe_http_url(&resolved) {
+                    segments.push(DashSegment {
+                        seq_key: n,
+                        duration_secs: seg_dur,
+                        url: resolved,
+                    });
+                }
             }
             (segments, Some(tmpl.start_number))
         }
@@ -592,13 +869,10 @@ fn render_master_playlist(mpd: &ParsedMpd) -> String {
     }
 
     let audio_bw = mpd.audio_tracks.first().map(|a| a.bandwidth).unwrap_or(0);
-    let audio_codec = mpd
-        .audio_tracks
-        .first()
-        .and_then(|a| a.codecs.as_deref());
+    let audio_codec = mpd.audio_tracks.first().and_then(|a| a.codecs.as_deref());
 
     for (idx, v) in mpd.video_tracks.iter().enumerate() {
-        let mut attrs = vec![format!("BANDWIDTH={}", v.bandwidth + audio_bw)];
+        let mut attrs = vec![format!("BANDWIDTH={}", v.bandwidth.saturating_add(audio_bw))];
         if let (Some(w), Some(h)) = (v.width, v.height) {
             attrs.push(format!("RESOLUTION={w}x{h}"));
         }
@@ -610,36 +884,99 @@ fn render_master_playlist(mpd: &ParsedMpd) -> String {
         if has_audio {
             attrs.push("AUDIO=\"audio\"".to_string());
         }
-        out.push_str(&format!("#EXT-X-STREAM-INF:{}\nvideo_{idx}.m3u8\n", attrs.join(",")));
+        out.push_str(&format!(
+            "#EXT-X-STREAM-INF:{}\nvideo_{idx}.m3u8\n",
+            attrs.join(",")
+        ));
     }
     out
 }
 
+fn render_media_playlist_with_cache(
+    track: &DashTrack,
+    is_live: bool,
+    track_key: &str,
+    proxy_segments: bool,
+    cache: &mut BridgeCache,
+) -> String {
+    let init_uri = track.init_url.as_ref().map(|u| {
+        if proxy_segments {
+            let id = cache.register_segment_url(u);
+            format!("seg/{id}")
+        } else {
+            u.clone()
+        }
+    });
+
+    let seg_uris: Vec<(u64, f64, String)> = track
+        .segments
+        .iter()
+        .map(|s| {
+            let uri = if proxy_segments {
+                let id = cache.register_segment_url(&s.url);
+                format!("seg/{id}")
+            } else {
+                s.url.clone()
+            };
+            (s.seq_key, s.duration_secs, uri)
+        })
+        .collect();
+
+    let tracker = cache.seq_maps.entry(track_key.to_string()).or_default();
+    render_media_playlist_entries(
+        init_uri.as_deref(),
+        &seg_uris,
+        track.explicit_start_seq,
+        is_live,
+        tracker,
+    )
+}
+
+#[cfg(test)]
 fn render_media_playlist(
     track: &DashTrack,
     is_live: bool,
     tracker: &mut SequenceTracker,
 ) -> String {
-    let max_dur = track
+    let seg_uris: Vec<(u64, f64, String)> = track
         .segments
         .iter()
-        .map(|s| s.duration_secs.ceil() as u64)
+        .map(|s| (s.seq_key, s.duration_secs, s.url.clone()))
+        .collect();
+    render_media_playlist_entries(
+        track.init_url.as_deref(),
+        &seg_uris,
+        track.explicit_start_seq,
+        is_live,
+        tracker,
+    )
+}
+
+fn render_media_playlist_entries(
+    init_uri: Option<&str>,
+    segments: &[(u64, f64, String)],
+    explicit_start_seq: Option<u64>,
+    is_live: bool,
+    tracker: &mut SequenceTracker,
+) -> String {
+    let max_dur = segments
+        .iter()
+        .map(|(_, dur, _)| dur.ceil() as u64)
         .max()
         .unwrap_or(2)
         .max(1);
 
-    let media_seq = match track.explicit_start_seq {
+    let media_seq = match explicit_start_seq {
         Some(seq) => seq,
-        None => track
-            .segments
+        None => segments
             .first()
-            .map(|s| tracker.seq_for(s.seq_key))
+            .map(|(seq_key, _, _)| tracker.seq_for(*seq_key))
             .unwrap_or(0),
     };
     // Register all segment keys in order so sequence numbers stay contiguous across refreshes.
-    if track.explicit_start_seq.is_none() {
-        for seg in &track.segments {
-            let _ = tracker.seq_for(seg.seq_key);
+    if explicit_start_seq.is_none() {
+        for (seq_key, _, _) in segments {
+            let _ = tracker.seq_for(*seq_key);
         }
     }
 
@@ -649,11 +986,11 @@ fn render_media_playlist(
     if !is_live {
         out.push_str("#EXT-X-PLAYLIST-TYPE:VOD\n");
     }
-    if let Some(ref init) = track.init_url {
+    if let Some(init) = init_uri {
         out.push_str(&format!("#EXT-X-MAP:URI=\"{init}\"\n"));
     }
-    for seg in &track.segments {
-        out.push_str(&format!("#EXTINF:{:.3},\n{}\n", seg.duration_secs, seg.url));
+    for (_, dur, uri) in segments {
+        out.push_str(&format!("#EXTINF:{dur:.3},\n{uri}\n"));
     }
     if !is_live {
         out.push_str("#EXT-X-ENDLIST\n");
@@ -670,7 +1007,11 @@ fn merge_templates(
         (Some(p), None) => Some(p.clone()),
         (None, Some(c)) => Some(c.clone()),
         (Some(p), Some(c)) => Some(SegmentTemplateSpec {
-            timescale: if c.timescale > 0 { c.timescale } else { p.timescale },
+            timescale: if c.timescale > 0 {
+                c.timescale
+            } else {
+                p.timescale
+            },
             duration: c.duration.or(p.duration),
             start_number: if c.start_number > 0 {
                 c.start_number
@@ -702,7 +1043,10 @@ fn extract_segment_template(xml: &str) -> Option<SegmentTemplateSpec> {
     let media = get_xml_attr(&open, "media").map(|s| decode_xml_entities(&s));
 
     let mut timeline = Vec::new();
-    if let Some(tl) = extract_elements(&tmpl_el, "SegmentTimeline").into_iter().next() {
+    if let Some(tl) = extract_elements(&tmpl_el, "SegmentTimeline")
+        .into_iter()
+        .next()
+    {
         for s_tag in extract_self_or_open_tags(&tl, "S") {
             let t = get_xml_attr(&s_tag, "t").and_then(|v| v.parse::<u64>().ok());
             if let Some(d) = get_xml_attr(&s_tag, "d").and_then(|v| v.parse::<u64>().ok()) {
@@ -732,50 +1076,52 @@ fn expand_dash_template(
     time: Option<u64>,
 ) -> String {
     let mut out = String::with_capacity(pattern.len() + 24);
-    let bytes = pattern.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            if let Some(rel_end) = pattern[i + 1..].find('$') {
-                let token = &pattern[i + 1..i + 1 + rel_end];
-                if token.is_empty() {
-                    out.push('$');
-                } else if token == "RepresentationID" {
-                    out.push_str(rep_id);
-                } else if token == "Bandwidth" {
-                    out.push_str(&bandwidth.to_string());
-                } else if let Some(rest) = token.strip_prefix("Number") {
-                    if let Some(n) = number {
-                        out.push_str(&format_dash_num(n, rest));
-                    }
-                } else if let Some(rest) = token.strip_prefix("Time") {
-                    if let Some(t) = time {
-                        out.push_str(&format_dash_num(t, rest));
-                    }
-                } else {
-                    out.push('$');
-                    out.push_str(token);
-                    out.push('$');
+    let mut rest = pattern;
+    while let Some(dollar_idx) = rest.find('$') {
+        out.push_str(&rest[..dollar_idx]);
+        let after_first = &rest[dollar_idx + 1..];
+        if let Some(end_idx) = after_first.find('$') {
+            let token = &after_first[..end_idx];
+            if token.is_empty() {
+                out.push('$');
+            } else if token == "RepresentationID" {
+                out.push_str(rep_id);
+            } else if token == "Bandwidth" {
+                out.push_str(&bandwidth.to_string());
+            } else if let Some(fmt_spec) = token.strip_prefix("Number") {
+                if let Some(n) = number {
+                    out.push_str(&format_dash_num(n, fmt_spec));
                 }
-                i += rel_end + 2;
-                continue;
+            } else if let Some(fmt_spec) = token.strip_prefix("Time") {
+                if let Some(t) = time {
+                    out.push_str(&format_dash_num(t, fmt_spec));
+                }
+            } else {
+                out.push('$');
+                out.push_str(token);
+                out.push('$');
             }
+            rest = &after_first[end_idx + 1..];
+        } else {
+            out.push('$');
+            rest = after_first;
         }
-        out.push(bytes[i] as char);
-        i += 1;
     }
+    out.push_str(rest);
     out
 }
 
 fn format_dash_num(val: u64, fmt_spec: &str) -> String {
-    // Handle optional printf width like `%05d` or `%06u`.
+    // Handle optional printf width like `%05d` or `%06u`, strictly bounded to prevent OOM.
     if let Some(rest) = fmt_spec.strip_prefix('%') {
         let digits: String = rest
             .chars()
             .take_while(|c| c.is_ascii_digit())
+            .take(4)
             .collect();
         if let Ok(width) = digits.parse::<usize>() {
-            return format!("{val:0width$}");
+            let safe_width = width.min(MAX_FORMAT_WIDTH);
+            return format!("{val:0safe_width$}");
         }
     }
     val.to_string()
@@ -956,6 +1302,9 @@ fn parse_iso8601_duration(s: &str) -> Option<f64> {
             continue;
         }
         let val: f64 = num.parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
         num.clear();
         match (in_time, ch) {
             (false, 'D') => total += val * 86_400.0,
@@ -965,21 +1314,31 @@ fn parse_iso8601_duration(s: &str) -> Option<f64> {
             _ => {}
         }
     }
-    Some(total)
+    if total.is_finite() {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 fn parse_iso8601_utc_secs(s: &str) -> Option<f64> {
-    // Minimal parser for `YYYY-MM-DDTHH:MM:SS(.fff)Z`.
+    // Minimal parser for `YYYY-MM-DDTHH:MM:SS(.fff)Z` with strict range validation.
     let clean = s.trim().trim_end_matches('Z');
     let (date_part, time_part) = clean.split_once('T')?;
     let mut d_it = date_part.split('-');
     let year: i64 = d_it.next()?.parse().ok()?;
     let month: u32 = d_it.next()?.parse().ok()?;
     let day: u32 = d_it.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
+        return None;
+    }
     let mut t_it = time_part.split(':');
     let hour: u64 = t_it.next()?.parse().ok()?;
     let min: u64 = t_it.next()?.parse().ok()?;
     let sec: f64 = t_it.next()?.parse().ok()?;
+    if hour > 23 || min > 59 || !sec.is_finite() || !(0.0..=60.0).contains(&sec) {
+        return None;
+    }
     let days = days_from_civil(year, month, day);
     Some(days as f64 * 86_400.0 + hour as f64 * 3_600.0 + min as f64 * 60.0 + sec)
 }
@@ -1003,7 +1362,9 @@ mod tests {
         assert!(is_dash_mpd_url(
             "https://cdn4.skygo.mn/live/disk1/MNB_World/DASH-FTA/MNB_World.mpd"
         ));
-        assert!(is_dash_mpd_url("https://example.com/stream/manifest.mpd?token=abc"));
+        assert!(is_dash_mpd_url(
+            "https://example.com/stream/manifest.mpd?token=abc"
+        ));
         assert!(!is_dash_mpd_url("https://example.com/live/index.m3u8"));
     }
 
@@ -1061,5 +1422,45 @@ mod tests {
         assert!(media.contains("#EXT-X-MAP:URI=\"https://cdn4.skygo.mn/"));
         assert!(media.contains("#EXTINF:1.000,"));
         assert!(!media.contains("#EXT-X-ENDLIST"));
+    }
+
+    #[test]
+    fn resists_dos_repeat_counts_huge_width_and_hls_injection() {
+        let malicious = r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD type="static" availabilityStartTime="2020-00-00T99:99:99Z">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" contentType="video" lang="en&#10;#EXT-X-KEY:METHOD=AES-128">
+      <SegmentTemplate timescale="1000" initialization="init.mp4&quot;&#10;#EXT-X-KEY" media="seg-$Number%999999999d$.m4s">
+        <SegmentTimeline>
+          <S t="0" d="1000" r="999999999999" />
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v1" bandwidth="1000000" codecs="avc1.4d401e&quot;,URI=&quot;file:///etc/passwd" />
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        let parsed = parse_mpd_xml(malicious, "https://example.com/live/test.mpd")
+            .expect("should safely parse bounded MPD");
+        assert_eq!(parsed.video_tracks[0].segments.len(), MAX_SEGMENTS_PER_TRACK);
+        // Malicious init URL containing quote/newline was dropped
+        assert!(parsed.video_tracks[0].init_url.is_none());
+        // Format width was clamped (no OOM)
+        assert!(parsed.video_tracks[0].segments[0].url.len() < 120);
+        // Master playlist contains no injected quotes or newlines
+        let master = render_master_playlist(&parsed);
+        assert!(!master.contains("file:///etc/passwd"));
+        assert!(!master.contains("EXT-X-KEY"));
+    }
+
+    #[test]
+    fn preserves_utf8_in_dash_template_and_validates_auth_prefix() {
+        let expanded = expand_dash_template("動画-$RepresentationID$-$Number%03d$.m4s", "hd", 0, Some(7), None);
+        assert_eq!(expanded, "動画-hd-007.m4s");
+
+        assert_eq!(strip_auth_prefix("/abc123/master.m3u8", "abc123"), Some("master.m3u8"));
+        assert_eq!(strip_auth_prefix("/wrong/master.m3u8", "abc123"), None);
+        assert_eq!(strip_auth_prefix("/master.m3u8", "abc123"), None);
+        assert!(parse_iso8601_utc_secs("2020-00-00T00:00:00Z").is_none());
     }
 }

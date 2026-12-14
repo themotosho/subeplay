@@ -1,9 +1,12 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+const MAX_CTL_OUTPUT_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VpnRegion {
@@ -126,6 +129,42 @@ pub fn protocol_label(proto: &str) -> &'static str {
         .unwrap_or("Automatic")
 }
 
+pub fn is_valid_region_id(region_id: &str) -> bool {
+    let s = region_id.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn is_valid_protocol(proto: &str) -> bool {
+    let s = proto.trim();
+    EXPRESS_PROTOCOLS
+        .iter()
+        .any(|(id, _)| id.eq_ignore_ascii_case(s))
+}
+
+fn is_safe_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode();
+            // Must be executable and must not be world-writable.
+            return (mode & 0o111) != 0 && (mode & 0o002) == 0;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Locate the `expressvpnctl` binary across macOS, Linux, and Windows.
 pub fn find_expressvpnctl() -> Option<PathBuf> {
     let candidates: &[&str] = &[
@@ -138,7 +177,7 @@ pub fn find_expressvpnctl() -> Option<PathBuf> {
     ];
     for c in candidates {
         let p = Path::new(c);
-        if p.is_file() {
+        if is_safe_executable(p) {
             return Some(p.to_path_buf());
         }
     }
@@ -149,8 +188,11 @@ pub fn find_expressvpnctl() -> Option<PathBuf> {
             "expressvpnctl"
         };
         for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join(bin_name);
-            if candidate.is_file() {
+            if is_safe_executable(&candidate) {
                 return Some(candidate);
             }
         }
@@ -160,17 +202,68 @@ pub fn find_expressvpnctl() -> Option<PathBuf> {
 
 fn run_ctl(bin: &Path, args: &[&str], timeout_secs: u32) -> Result<String, String> {
     let timeout_str = timeout_secs.to_string();
-    let output = Command::new(bin)
+    let mut child = Command::new(bin)
         .arg("--timeout")
         .arg(&timeout_str)
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Failed to run expressvpnctl: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe
+                .by_ref()
+                .take(MAX_CTL_OUTPUT_BYTES)
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe
+                .by_ref()
+                .take(MAX_CTL_OUTPUT_BYTES)
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
 
-    if output.status.success() {
+    let hard_deadline = Instant::now() + Duration::from_secs(u64::from(timeout_secs) + 5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= hard_deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("expressvpnctl command timed out".to_string());
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for expressvpnctl: {e}"));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+
+    if status.success() {
         Ok(stdout)
     } else {
         let detail = if !stderr.is_empty() {
@@ -178,7 +271,7 @@ fn run_ctl(bin: &Path, args: &[&str], timeout_secs: u32) -> Result<String, Strin
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("expressvpnctl exited with status {}", output.status)
+            format!("expressvpnctl exited with status {status}")
         };
         Err(detail)
     }
@@ -226,6 +319,10 @@ pub fn query_live_status(bin: &Path) -> Result<ExpressLiveStatus, String> {
 }
 
 pub fn connect_region(bin: &Path, region_id: &str) -> Result<ExpressLiveStatus, String> {
+    let region_id = region_id.trim();
+    if !is_valid_region_id(region_id) {
+        return Err("Invalid ExpressVPN region identifier".to_string());
+    }
     let first_try = run_ctl(bin, &["connect", region_id], 25);
     if let Err(err) = first_try {
         let lower = err.to_lowercase();
@@ -271,7 +368,11 @@ pub fn disconnect(bin: &Path) -> Result<(), String> {
 }
 
 pub fn set_protocol(bin: &Path, protocol: &str) -> Result<(), String> {
-    run_ctl(bin, &["set", "protocol", protocol], 8)?;
+    let proto = protocol.trim();
+    if !is_valid_protocol(proto) {
+        return Err(format!("Unsupported ExpressVPN protocol '{proto}'"));
+    }
+    run_ctl(bin, &["set", "protocol", proto], 8)?;
     Ok(())
 }
 
@@ -466,12 +567,13 @@ fn title_case_slug(slug: &str) -> String {
             if part == "cbd" || part == "dc" || part == "uk" || part == "usa" {
                 return part.to_ascii_uppercase();
             }
-            if part.starts_with('(') {
-                let inner = &part[1..];
+            if let Some(inner) = part.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
                 return format!("({})", title_case_word(inner, idx == 0));
             }
-            if part.ends_with(')') {
-                let inner = &part[..part.len() - 1];
+            if let Some(inner) = part.strip_prefix('(') {
+                return format!("({}", title_case_word(inner, idx == 0));
+            }
+            if let Some(inner) = part.strip_suffix(')') {
                 return format!("{})", title_case_word(inner, idx == 0));
             }
             if idx > 0 && LOWER_WORDS.contains(&part) {
@@ -839,5 +941,22 @@ mod tests {
                 "japan-tokyo"
             ]
         );
+    }
+
+    #[test]
+    fn rejects_cli_flag_injection_in_region_and_protocol() {
+        assert!(is_valid_region_id("usa-new-york"));
+        assert!(is_valid_region_id("usa-st.-louis"));
+        assert!(is_valid_region_id("smart"));
+        assert!(!is_valid_region_id("--help"));
+        assert!(!is_valid_region_id("-v"));
+        assert!(!is_valid_region_id("usa;rm -rf /"));
+        assert!(!is_valid_region_id("usa\nnew-york"));
+        assert!(!is_valid_region_id(""));
+
+        assert!(is_valid_protocol("wireguard"));
+        assert!(is_valid_protocol("lightwayudp"));
+        assert!(!is_valid_protocol("--exec"));
+        assert!(!is_valid_protocol("invalidproto"));
     }
 }

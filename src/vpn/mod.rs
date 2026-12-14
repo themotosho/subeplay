@@ -3,6 +3,9 @@ pub mod proxy_bridge;
 pub mod wireguard;
 pub mod wireguard_conf;
 
+use std::fmt;
+use std::io::Read;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,7 +18,9 @@ use proxy_bridge::{LocalProxyBridge, ProxyUpstream};
 use wireguard::WgTunnel;
 pub use wireguard_conf::WireGuardConfig;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+const MAX_IP_CHECK_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
 pub enum VpnProfileKind {
     WireGuard(WireGuardConfig),
     Socks5 {
@@ -30,6 +35,38 @@ pub enum VpnProfileKind {
         username: String,
         password: String,
     },
+}
+
+impl fmt::Debug for VpnProfileKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WireGuard(cfg) => f.debug_tuple("WireGuard").field(cfg).finish(),
+            Self::Socks5 {
+                host,
+                port,
+                username,
+                ..
+            } => f
+                .debug_struct("Socks5")
+                .field("host", host)
+                .field("port", port)
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::HttpProxy {
+                host,
+                port,
+                username,
+                ..
+            } => f
+                .debug_struct("HttpProxy")
+                .field("host", host)
+                .field("port", port)
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,7 +243,7 @@ impl VpnSettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum VpnBackend {
     ExpressVpn {
         region_id: String,
@@ -215,7 +252,33 @@ pub enum VpnBackend {
     LocalProxy {
         profile_id: String,
         local_proxy_url: String,
+        display_addr: String,
     },
+}
+
+impl fmt::Debug for VpnBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExpressVpn {
+                region_id,
+                protocol,
+            } => f
+                .debug_struct("ExpressVpn")
+                .field("region_id", region_id)
+                .field("protocol", protocol)
+                .finish(),
+            Self::LocalProxy {
+                profile_id,
+                display_addr,
+                ..
+            } => f
+                .debug_struct("LocalProxy")
+                .field("profile_id", profile_id)
+                .field("display_addr", display_addr)
+                .field("local_proxy_url", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -641,8 +704,8 @@ impl VpnManager {
         });
     }
 
-    pub fn poll(&mut self, egui_ctx: &egui::Context) -> Option<VpnStateUpdate> {
-        let mut update = None;
+    pub fn poll(&mut self, egui_ctx: &egui::Context) -> Vec<VpnStateUpdate> {
+        let mut updates = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 VpnEvent::ExpressCatalogLoaded { regions, live } => {
@@ -695,7 +758,7 @@ impl VpnManager {
                                 checking_ip: true,
                             };
                             self.check_external_ip(egui_ctx.clone());
-                            update = Some(VpnStateUpdate::Connected {
+                            updates.push(VpnStateUpdate::Connected {
                                 display_name,
                                 proxy_url: None,
                                 express_region_id: Some(effective_id),
@@ -741,7 +804,7 @@ impl VpnManager {
                         checking_ip: true,
                     };
                     self.check_external_ip(egui_ctx.clone());
-                    update = Some(VpnStateUpdate::Connected {
+                    updates.push(VpnStateUpdate::Connected {
                         display_name,
                         proxy_url: None,
                         express_region_id: Some(effective_id),
@@ -759,7 +822,7 @@ impl VpnManager {
                         display_name,
                         message: message.clone(),
                     };
-                    update = Some(VpnStateUpdate::Error(message));
+                    updates.push(VpnStateUpdate::Error(message));
                 }
                 VpnEvent::ExpressDisconnected { generation, result } => {
                     if generation != self.generation {
@@ -768,7 +831,7 @@ impl VpnManager {
                     match result {
                         Ok(()) => {
                             self.status = VpnStatus::Disconnected;
-                            update = Some(VpnStateUpdate::Disconnected {
+                            updates.push(VpnStateUpdate::Disconnected {
                                 message: "ExpressVPN disconnected".to_string(),
                             });
                         }
@@ -777,17 +840,17 @@ impl VpnManager {
                                 display_name: "ExpressVPN".to_string(),
                                 message: err.clone(),
                             };
-                            update = Some(VpnStateUpdate::Error(err));
+                            updates.push(VpnStateUpdate::Error(err));
                         }
                     }
                 }
                 VpnEvent::ExpressProtocolUpdated { result } => match result {
                     Ok(proto) => {
                         self.express_protocol = proto.clone();
-                        update = Some(VpnStateUpdate::ProtocolChanged(proto));
+                        updates.push(VpnStateUpdate::ProtocolChanged(proto));
                     }
                     Err(err) => {
-                        update = Some(VpnStateUpdate::Error(err));
+                        updates.push(VpnStateUpdate::Error(err));
                     }
                 },
                 VpnEvent::LocalConnectOk {
@@ -802,11 +865,13 @@ impl VpnManager {
                         continue;
                     }
                     let local_proxy_url = bridge.proxy_url();
+                    let display_addr = bridge.display_addr();
                     self.bridge = Some(bridge);
                     self.status = VpnStatus::Connected {
                         backend: VpnBackend::LocalProxy {
                             profile_id,
                             local_proxy_url: local_proxy_url.clone(),
+                            display_addr,
                         },
                         display_name: display_name.clone(),
                         compact_label,
@@ -815,7 +880,7 @@ impl VpnManager {
                         checking_ip: true,
                     };
                     self.check_external_ip(egui_ctx.clone());
-                    update = Some(VpnStateUpdate::Connected {
+                    updates.push(VpnStateUpdate::Connected {
                         display_name,
                         proxy_url: Some(local_proxy_url),
                         express_region_id: None,
@@ -833,7 +898,7 @@ impl VpnManager {
                         display_name,
                         message: message.clone(),
                     };
-                    update = Some(VpnStateUpdate::Error(message));
+                    updates.push(VpnStateUpdate::Error(message));
                 }
                 VpnEvent::IpChecked {
                     generation,
@@ -861,7 +926,7 @@ impl VpnManager {
                 }
             }
         }
-        update
+        updates
     }
 }
 
@@ -869,6 +934,22 @@ impl Drop for VpnManager {
     fn drop(&mut self) {
         self.stop_local_bridge();
     }
+}
+
+fn read_bounded_json(resp: ureq::Response) -> Option<serde_json::Value> {
+    let mut reader = resp.into_reader();
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_IP_CHECK_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+fn parse_valid_ip(v: &serde_json::Value) -> Option<String> {
+    let raw = v.get("ip").and_then(|x| x.as_str())?.trim();
+    raw.parse::<IpAddr>().ok().map(|ip| ip.to_string())
 }
 
 fn query_external_ip(proxy_url: Option<&str>) -> (Option<String>, Option<String>) {
@@ -887,20 +968,19 @@ fn query_external_ip(proxy_url: Option<&str>) -> (Option<String>, Option<String>
 
     // Primary: ipwho.is returns IP + city + region/state + country in clean JSON.
     if let Ok(resp) = agent.get("https://ipwho.is/").call() {
-        if let Ok(text) = resp.into_string() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                let ip = v.get("ip").and_then(|x| x.as_str()).map(str::to_string);
-                let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("");
-                let region = v.get("region").and_then(|x| x.as_str()).unwrap_or("");
-                let country = v.get("country").and_then(|x| x.as_str()).unwrap_or("");
+        if let Some(v) = read_bounded_json(resp) {
+            if let Some(ip) = parse_valid_ip(&v) {
+                let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let region = v.get("region").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let country = v.get("country").and_then(|x| x.as_str()).unwrap_or("").trim();
                 let mut parts: Vec<&str> = Vec::new();
-                if !city.is_empty() {
+                if !city.is_empty() && city.len() <= 64 {
                     parts.push(city);
                 }
-                if !region.is_empty() && !region.eq_ignore_ascii_case(city) {
+                if !region.is_empty() && region.len() <= 64 && !region.eq_ignore_ascii_case(city) {
                     parts.push(region);
                 }
-                if !country.is_empty() {
+                if !country.is_empty() && country.len() <= 64 {
                     parts.push(country);
                 }
                 let loc = if parts.is_empty() {
@@ -908,20 +988,16 @@ fn query_external_ip(proxy_url: Option<&str>) -> (Option<String>, Option<String>
                 } else {
                     Some(parts.join(", "))
                 };
-                if ip.is_some() {
-                    return (ip, loc);
-                }
+                return (Some(ip), loc);
             }
         }
     }
 
     // Fallback: api.ipify.org
     if let Ok(resp) = agent.get("https://api.ipify.org?format=json").call() {
-        if let Ok(text) = resp.into_string() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(ip) = v.get("ip").and_then(|x| x.as_str()) {
-                    return (Some(ip.to_string()), None);
-                }
+        if let Some(v) = read_bounded_json(resp) {
+            if let Some(ip) = parse_valid_ip(&v) {
+                return (Some(ip), None);
             }
         }
     }
@@ -942,5 +1018,33 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.0} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_secrets_in_vpn_debug_output() {
+        let profile = VpnProfile::new_socks5(
+            "Private Proxy".to_string(),
+            "proxy.example.com".to_string(),
+            1080,
+            "alice".to_string(),
+            "super-secret-pass-999".to_string(),
+        );
+        let dbg = format!("{profile:?}");
+        assert!(!dbg.contains("super-secret-pass-999"));
+        assert!(dbg.contains("<redacted>"));
+
+        let backend = VpnBackend::LocalProxy {
+            profile_id: "p1".to_string(),
+            local_proxy_url: "http://aeon:deadbeefcafebabe@127.0.0.1:41234".to_string(),
+            display_addr: "127.0.0.1:41234".to_string(),
+        };
+        let b_dbg = format!("{backend:?}");
+        assert!(!b_dbg.contains("deadbeefcafebabe"));
+        assert!(b_dbg.contains("127.0.0.1:41234"));
     }
 }

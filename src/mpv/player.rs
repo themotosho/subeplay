@@ -6,19 +6,15 @@ use std::ptr;
 use serde::{Deserialize, Serialize};
 
 use super::ffi;
+use crate::security;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RtspTransport {
     Auto,
+    #[default]
     Tcp,
     Udp,
     Http,
-}
-
-impl Default for RtspTransport {
-    fn default() -> Self {
-        Self::Tcp
-    }
 }
 
 impl RtspTransport {
@@ -41,20 +37,15 @@ impl RtspTransport {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AspectOverride {
+    #[default]
     Auto,
     Ratio16x9,
     Ratio4x3,
     Ratio21x9,
     Ratio1x1,
     Ratio9x16,
-}
-
-impl Default for AspectOverride {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl AspectOverride {
@@ -90,17 +81,12 @@ impl AspectOverride {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DeinterlaceMode {
+    #[default]
     Auto,
     On,
     Off,
-}
-
-impl Default for DeinterlaceMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl DeinterlaceMode {
@@ -121,16 +107,11 @@ impl DeinterlaceMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HwdecMode {
+    #[default]
     AutoSafe,
     Software,
-}
-
-impl Default for HwdecMode {
-    fn default() -> Self {
-        Self::AutoSafe
-    }
 }
 
 impl HwdecMode {
@@ -514,6 +495,11 @@ impl MpvPlayer {
             recent_logs: Vec::new(),
         };
 
+        // Security hardening: disable ambient mpv user configs, Lua/JS auto-scripts, and unsafe playlists.
+        player.set_option_string("config", "no").ok();
+        player.set_option_string("load-scripts", "no").ok();
+        player.set_option_string("load-unsafe-playlists", "no").ok();
+
         // Core video/audio rendering & timing options.
         player.set_option_string("vo", "libmpv")?;
         player.set_option_string("video-timing-offset", "0").ok();
@@ -580,12 +566,9 @@ impl MpvPlayer {
             .ok();
         self.set_option_string("ytdl", if opts.ytdl_enabled { "yes" } else { "no" })
             .ok();
-        let ua = if !opts.user_agent.trim().is_empty() {
-            opts.user_agent.trim()
-        } else {
-            DEFAULT_BROWSER_USER_AGENT
-        };
-        self.set_option_string("user-agent", ua).ok();
+        let ua = security::sanitize_http_header_value(&opts.user_agent)
+            .unwrap_or_else(|| DEFAULT_BROWSER_USER_AGENT.to_string());
+        self.set_option_string("user-agent", &ua).ok();
     }
 
     pub fn apply_stream_options(
@@ -621,27 +604,27 @@ impl MpvPlayer {
             self.set_property_string("demuxer-lavf-o", "").ok();
         }
 
-        // Per-channel User-Agent -> user setting -> realistic browser UA (avoids CDN 403 blocks).
+        // Per-channel User-Agent -> user setting -> realistic browser UA (sanitized against CRLF injection).
         let channel_ua = headers
             .and_then(|h| h.user_agent.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let user_ua = Some(opts.user_agent.trim()).filter(|s| !s.is_empty());
-        let effective_ua = channel_ua.or(user_ua).unwrap_or(DEFAULT_BROWSER_USER_AGENT);
-        self.set_property_string("user-agent", effective_ua).ok();
+            .and_then(security::sanitize_http_header_value);
+        let user_ua = security::sanitize_http_header_value(&opts.user_agent);
+        let effective_ua = channel_ua
+            .or(user_ua)
+            .unwrap_or_else(|| DEFAULT_BROWSER_USER_AGENT.to_string());
+        self.set_property_string("user-agent", &effective_ua).ok();
 
-        // Per-channel Referer (always reset so a previous channel's referrer never leaks).
+        // Per-channel Referer (strict http/https URL, always reset so previous channel headers never leak).
         let referrer = headers
             .and_then(|h| h.referrer.as_deref())
-            .map(str::trim)
-            .unwrap_or("");
-        self.set_property_string("referrer", referrer).ok();
+            .and_then(security::sanitize_http_url_header)
+            .unwrap_or_default();
+        self.set_property_string("referrer", &referrer).ok();
 
-        // Per-channel Origin header if present (cleared otherwise).
+        // Per-channel Origin header if valid http/https URL without commas or CRLF (cleared otherwise).
         let origin = headers
             .and_then(|h| h.origin.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .and_then(security::sanitize_http_url_header);
         if let Some(orig) = origin {
             self.set_property_string("http-header-fields", &format!("Origin: {orig}"))
                 .ok();
@@ -651,11 +634,11 @@ impl MpvPlayer {
     }
 
     /// Route libmpv / FFmpeg and yt-dlp network traffic through the local VPN proxy bridge
-    /// (e.g. `http://127.0.0.1:<port>`), or clear the proxy when disconnected.
+    /// (e.g. `http://aeon:<token>@127.0.0.1:<port>`), or clear the proxy when disconnected.
     pub fn set_http_proxy(&self, proxy_url: Option<&str>) {
-        match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        match proxy_url.and_then(|raw| security::validate_proxy_url(raw).ok()) {
             Some(url) => {
-                self.set_property_string("http-proxy", url).ok();
+                self.set_property_string("http-proxy", &url).ok();
                 self.set_property_string("ytdl-raw-options", &format!("proxy={url}"))
                     .ok();
             }
@@ -695,6 +678,9 @@ impl MpvPlayer {
     }
 
     fn observe(&self, name: &str, userdata: u64, format: c_int) {
+        if self.handle.is_null() {
+            return;
+        }
         if let Ok(c_name) = CString::new(name) {
             unsafe {
                 ffi::mpv_observe_property(self.handle, userdata, c_name.as_ptr(), format);
@@ -703,6 +689,9 @@ impl MpvPlayer {
     }
 
     pub fn set_option_string(&self, name: &str, value: &str) -> Result<(), String> {
+        if self.handle.is_null() {
+            return Err("mpv handle is closed".to_string());
+        }
         let c_name = CString::new(name).map_err(|e| e.to_string())?;
         let c_val = CString::new(value).map_err(|e| e.to_string())?;
         let rc = unsafe { ffi::mpv_set_option_string(self.handle, c_name.as_ptr(), c_val.as_ptr()) };
@@ -714,6 +703,9 @@ impl MpvPlayer {
     }
 
     pub fn set_property_string(&self, name: &str, value: &str) -> Result<(), String> {
+        if self.handle.is_null() {
+            return Err("mpv handle is closed".to_string());
+        }
         let c_name = CString::new(name).map_err(|e| e.to_string())?;
         let c_val = CString::new(value).map_err(|e| e.to_string())?;
         let rc =
@@ -726,6 +718,9 @@ impl MpvPlayer {
     }
 
     pub fn set_property_flag(&self, name: &str, value: bool) -> Result<(), String> {
+        if self.handle.is_null() {
+            return Err("mpv handle is closed".to_string());
+        }
         let c_name = CString::new(name).map_err(|e| e.to_string())?;
         let mut flag: c_int = if value { 1 } else { 0 };
         let rc = unsafe {
@@ -744,6 +739,12 @@ impl MpvPlayer {
     }
 
     pub fn set_property_double(&self, name: &str, mut value: f64) -> Result<(), String> {
+        if self.handle.is_null() {
+            return Err("mpv handle is closed".to_string());
+        }
+        if !value.is_finite() {
+            return Err(format!("Non-finite float value for mpv property '{name}'"));
+        }
         let c_name = CString::new(name).map_err(|e| e.to_string())?;
         let rc = unsafe {
             ffi::mpv_set_property(
@@ -761,6 +762,9 @@ impl MpvPlayer {
     }
 
     pub fn set_property_i64(&self, name: &str, mut value: i64) -> Result<(), String> {
+        if self.handle.is_null() {
+            return Err("mpv handle is closed".to_string());
+        }
         let c_name = CString::new(name).map_err(|e| e.to_string())?;
         let rc = unsafe {
             ffi::mpv_set_property(
@@ -778,6 +782,9 @@ impl MpvPlayer {
     }
 
     pub fn get_property_string(&self, name: &str) -> Option<String> {
+        if self.handle.is_null() {
+            return None;
+        }
         let c_name = CString::new(name).ok()?;
         let ptr = unsafe { ffi::mpv_get_property_string(self.handle, c_name.as_ptr()) };
         if ptr.is_null() {
@@ -789,6 +796,9 @@ impl MpvPlayer {
     }
 
     pub fn command_async(&self, args: &[&str]) -> Result<(), String> {
+        if self.handle.is_null() {
+            return Err("mpv handle is closed".to_string());
+        }
         let c_strings: Result<Vec<CString>, _> = args.iter().map(|s| CString::new(*s)).collect();
         let c_strings = c_strings.map_err(|e| e.to_string())?;
         let mut ptrs: Vec<*const c_char> = c_strings.iter().map(|s| s.as_ptr()).collect();
@@ -802,6 +812,9 @@ impl MpvPlayer {
     }
 
     pub fn load_media(&mut self, uri: &str) -> Result<(), String> {
+        if security::is_dangerous_mpv_uri(uri) {
+            return Err("Blocked unsupported or unsafe media URI scheme".to_string());
+        }
         self.state.last_error = None;
         self.state.is_loading = true;
         self.file_loaded_since_start = false;
@@ -866,12 +879,18 @@ impl MpvPlayer {
     }
 
     pub fn seek_absolute(&mut self, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
         let clamped = seconds.max(0.0);
         self.state.time_pos = clamped;
         self.command_async(&["seek", &format!("{clamped:.3}"), "absolute"]).ok();
     }
 
     pub fn seek_relative(&mut self, delta_seconds: f64) {
+        if !delta_seconds.is_finite() {
+            return;
+        }
         self.command_async(&["seek", &format!("{delta_seconds:.3}"), "relative"]).ok();
     }
 
@@ -884,6 +903,9 @@ impl MpvPlayer {
     }
 
     pub fn set_volume(&mut self, volume: f64) {
+        if !volume.is_finite() {
+            return;
+        }
         let clamped = volume.clamp(0.0, 150.0);
         self.state.volume = clamped;
         self.set_property_double("volume", clamped).ok();
@@ -896,6 +918,9 @@ impl MpvPlayer {
     }
 
     pub fn set_speed(&mut self, speed: f64) {
+        if !speed.is_finite() {
+            return;
+        }
         let clamped = speed.clamp(0.25, 4.0);
         self.state.speed = clamped;
         self.set_property_double("speed", clamped).ok();
@@ -1019,6 +1044,9 @@ impl MpvPlayer {
     }
 
     pub fn poll_events(&mut self) -> Vec<PlayerEvent> {
+        if self.handle.is_null() {
+            return Vec::new();
+        }
         let mut events = Vec::new();
         let mut should_refresh_tracks = false;
         let mut should_refresh_editions = false;
@@ -1111,17 +1139,15 @@ impl MpvPlayer {
                 ffi::MPV_EVENT_AUDIO_RECONFIG => {
                     should_refresh_tracks = true;
                 }
-                ffi::MPV_EVENT_PROPERTY_CHANGE => {
-                    if !ev.data.is_null() {
-                        let prop = unsafe { &*(ev.data as *const ffi::mpv_event_property) };
-                        self.handle_property_change(
-                            ev.reply_userdata,
-                            prop,
-                            &mut should_refresh_tracks,
-                            &mut should_refresh_editions,
-                            &mut should_refresh_playlist,
-                        );
-                    }
+                ffi::MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
+                    let prop = unsafe { &*(ev.data as *const ffi::mpv_event_property) };
+                    self.handle_property_change(
+                        ev.reply_userdata,
+                        prop,
+                        &mut should_refresh_tracks,
+                        &mut should_refresh_editions,
+                        &mut should_refresh_playlist,
+                    );
                 }
                 _ => {}
             }

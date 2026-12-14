@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::mpv::NetworkOptions;
 use crate::playlist::MediaKind;
+use crate::security;
 use crate::vpn::VpnSettings;
+
+const MAX_FAILED_CHANNELS: usize = 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentStream {
@@ -124,12 +128,7 @@ impl SavedState {
         let Some(path) = Self::config_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(&path, json);
-        }
+        let _ = write_private_json_atomic(&path, self);
     }
 
     pub fn record_stream(&mut self, url: &str, title: &str) {
@@ -177,6 +176,13 @@ impl SavedState {
         }
         let short = compact_failure_reason(reason);
         self.failed_channels.insert(key, short);
+        while self.failed_channels.len() > MAX_FAILED_CHANNELS {
+            if let Some(first_key) = self.failed_channels.keys().next().cloned() {
+                self.failed_channels.remove(&first_key);
+            } else {
+                break;
+            }
+        }
         self.save();
     }
 
@@ -210,14 +216,61 @@ fn compact_failure_reason(reason: &str) -> String {
         "TLS/SSL error".to_string()
     } else {
         let trimmed = reason.trim();
-        if trimmed.len() > 64 {
-            format!("{}…", &trimmed[..64])
-        } else if trimmed.is_empty() {
+        if trimmed.is_empty() {
             "Failed to connect".to_string()
         } else {
-            trimmed.to_string()
+            security::truncate_chars(trimmed, 64)
         }
     }
+}
+
+/// Atomically serialize `state` to `path` with owner-only permissions (`0600` on Unix)
+/// so stored WireGuard private keys and proxy passwords are protected from other local users
+/// and never half-written on crash.
+fn write_private_json_atomic(path: &Path, state: &SavedState) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let json = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
+    let suffix = security::random_u64();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{suffix:016x}.tmp"));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(err) = file.write_all(json.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -265,5 +318,34 @@ mod tests {
         assert_eq!(parsed.vpn.profiles.len(), 1);
         assert_eq!(parsed.vpn.profiles[0].name, "Home SOCKS");
         assert_eq!(parsed.vpn.profiles[0].endpoint_summary(), "127.0.0.1:1080");
+    }
+
+    #[test]
+    fn compacts_multibyte_utf8_failure_reasons_without_panicking() {
+        // > 64 Unicode chars and > 180 UTF-8 bytes; old `&trimmed[..64]` panicked mid-char!
+        let long_jp = "テレビ東京ライブ — 接続に失敗しました：ストリームが現在オフラインか地域制限されています。別のチャンネルまたは別のVPNリージョンをお試しください。";
+        let short = compact_failure_reason(long_jp);
+        assert!(short.ends_with('…'));
+        assert_eq!(short.chars().count(), 65);
+    }
+
+    #[test]
+    fn atomic_save_creates_owner_only_file() {
+        let dir = std::env::temp_dir().join(format!("aeonflux-state-test-{:x}", security::random_u64()));
+        let path = dir.join("state.json");
+        let state = SavedState::default();
+        write_private_json_atomic(&path, &state).expect("atomic save should succeed");
+        let raw = fs::read_to_string(&path).expect("saved state readable");
+        let parsed: SavedState = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(parsed.volume, 100.0);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

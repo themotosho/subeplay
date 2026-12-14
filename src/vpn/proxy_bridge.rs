@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -8,6 +8,9 @@ use std::time::Duration;
 use base64::Engine as _;
 
 use super::wireguard::{AttachStreamCmd, WgTunnel};
+use crate::security;
+
+const MAX_CONCURRENT_PROXY_CLIENTS: usize = 128;
 
 #[derive(Clone)]
 pub enum ProxyUpstream {
@@ -26,11 +29,21 @@ pub enum ProxyUpstream {
     },
 }
 
-/// Localhost-only HTTP/HTTPS CONNECT proxy bridge (`http://127.0.0.1:<port>`).
+struct ActiveProxyClientGuard(Arc<AtomicUsize>);
+impl Drop for ActiveProxyClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Localhost-only authenticated HTTP/HTTPS CONNECT proxy bridge
+/// (`http://aeon:<token>@127.0.0.1:<port>`).
 /// Allows libmpv / FFmpeg, yt-dlp, and ureq to route all traffic through WireGuard,
-/// SOCKS5 (with remote DNS), or HTTP(S) VPN servers with zero admin rights.
+/// SOCKS5 (with remote DNS), or HTTP(S) VPN servers with zero admin rights, while
+/// rejecting unauthorized local processes or browser DNS-rebinding requests with 407.
 pub struct LocalProxyBridge {
     port: u16,
+    auth_token: String,
     upstream: ProxyUpstream,
     stop_flag: Arc<AtomicBool>,
     rx_bytes: Arc<AtomicU64>,
@@ -40,15 +53,23 @@ pub struct LocalProxyBridge {
 
 impl LocalProxyBridge {
     pub fn start(upstream: ProxyUpstream) -> Result<Self, String> {
-        // Pre-verify TCP reachability for SOCKS5 / HTTP proxy servers before claiming Connected.
+        // Pre-verify TCP reachability and valid host/port for SOCKS5 / HTTP proxy servers.
         match &upstream {
             ProxyUpstream::Socks5 { host, port, .. } | ProxyUpstream::Http { host, port, .. } => {
+                if !is_valid_host(host) || *port == 0 {
+                    return Err(format!("Invalid proxy host or port: {host}:{port}"));
+                }
                 let addr = resolve_first(host, *port)?;
                 TcpStream::connect_timeout(&addr, Duration::from_secs(6))
                     .map_err(|e| format!("Could not reach proxy {host}:{port} — {e}"))?;
             }
             ProxyUpstream::WireGuard(_) => {}
         }
+
+        let auth_token = security::random_hex_token(16)?;
+        let expected_basic = Arc::new(
+            base64::engine::general_purpose::STANDARD.encode(format!("aeon:{auth_token}")),
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Failed to bind local VPN proxy bridge: {e}"))?;
@@ -63,6 +84,7 @@ impl LocalProxyBridge {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let rx_bytes = Arc::new(AtomicU64::new(0));
         let tx_bytes = Arc::new(AtomicU64::new(0));
+        let active_clients = Arc::new(AtomicUsize::new(0));
 
         let stop_clone = Arc::clone(&stop_flag);
         let rx_clone = Arc::clone(&rx_bytes);
@@ -74,13 +96,26 @@ impl LocalProxyBridge {
             .spawn(move || {
                 while !stop_clone.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((mut stream, _)) => {
+                            let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_CONCURRENT_PROXY_CLIENTS {
+                                active_clients.fetch_sub(1, Ordering::AcqRel);
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            }
+                            let guard = ActiveProxyClientGuard(Arc::clone(&active_clients));
                             let up = upstream_clone.clone();
                             let rx = Arc::clone(&rx_clone);
                             let tx = Arc::clone(&tx_clone);
-                            let _ = thread::spawn(move || {
-                                let _ = handle_client(stream, up, rx, tx);
-                            });
+                            let auth = Arc::clone(&expected_basic);
+                            let _ = thread::Builder::new()
+                                .name("aeonflux-vpn-client".to_string())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    let _ = handle_client(stream, up, &auth, rx, tx);
+                                });
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(10));
@@ -93,6 +128,7 @@ impl LocalProxyBridge {
 
         Ok(Self {
             port,
+            auth_token,
             upstream,
             stop_flag,
             rx_bytes,
@@ -101,8 +137,14 @@ impl LocalProxyBridge {
         })
     }
 
+    /// Full authenticated proxy URL for `libmpv`, `ureq`, and `yt-dlp`. Never display in UI/logs.
     pub fn proxy_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("http://aeon:{}@127.0.0.1:{}", self.auth_token, self.port)
+    }
+
+    /// Credential-free address safe to display in UI status badges.
+    pub fn display_addr(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
     }
 
     pub fn traffic_bytes(&self) -> (u64, u64) {
@@ -151,6 +193,7 @@ enum ParsedProxyRequest {
 fn handle_client(
     mut client: TcpStream,
     upstream: ProxyUpstream,
+    expected_basic: &str,
     rx_bytes: Arc<AtomicU64>,
     tx_bytes: Arc<AtomicU64>,
 ) -> io::Result<()> {
@@ -160,10 +203,18 @@ fn handle_client(
     let _ = client.set_nodelay(true);
 
     let (header_bytes, leftover) = read_http_header(&mut client)?;
+
+    if !verify_proxy_basic_auth(&header_bytes, expected_basic) {
+        let _ = client.write_all(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"AeonFlux\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return Ok(());
+    }
+
     let parsed = match parse_proxy_request(&header_bytes) {
         Ok(p) => p,
         Err(_) => {
-            let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
             return Ok(());
         }
     };
@@ -229,7 +280,7 @@ fn handle_client(
             ) {
                 Ok(s) => s,
                 Err(_) => {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
                     return Ok(());
                 }
             };
@@ -253,14 +304,14 @@ fn handle_client(
             let addr = match resolve_first(&proxy_host, proxy_port) {
                 Ok(a) => a,
                 Err(_) => {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
                     return Ok(());
                 }
             };
             let mut remote = match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
                 Ok(s) => s,
                 Err(_) => {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
                     return Ok(());
                 }
             };
@@ -276,7 +327,8 @@ fn handle_client(
 
             let forward_head = match parsed {
                 ParsedProxyRequest::Connect { host, port } => {
-                    let mut h = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+                    let authority = format_host_port(&host, port);
+                    let mut h = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
                     if let Some(auth) = &auth_header {
                         h.push_str(auth);
                     }
@@ -284,7 +336,8 @@ fn handle_client(
                     h.into_bytes()
                 }
                 ParsedProxyRequest::PlainHttp { raw_head, .. } => {
-                    inject_proxy_auth(&raw_head, auth_header.as_deref())
+                    // Always strip the local bridge Proxy-Authorization before forwarding upstream!
+                    rewrite_upstream_http_proxy_head(&raw_head, auth_header.as_deref())
                 }
             };
 
@@ -297,6 +350,34 @@ fn handle_client(
             Ok(())
         }
     }
+}
+
+fn verify_proxy_basic_auth(raw_head: &[u8], expected_basic: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(raw_head) else {
+        return false;
+    };
+    for line in text.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("proxy-authorization") {
+                let val = v.trim();
+                let mut parts = val.split_whitespace();
+                let Some(scheme) = parts.next() else {
+                    return false;
+                };
+                let Some(token) = parts.next() else {
+                    return false;
+                };
+                if parts.next().is_some() || !scheme.eq_ignore_ascii_case("basic") {
+                    return false;
+                }
+                return security::constant_time_eq(token.as_bytes(), expected_basic.as_bytes());
+            }
+        }
+    }
+    false
 }
 
 fn read_http_header(stream: &mut TcpStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
@@ -334,10 +415,16 @@ fn parse_proxy_request(raw_head: &[u8]) -> Result<ParsedProxyRequest, String> {
     let text = std::str::from_utf8(raw_head).map_err(|_| "non-UTF8 HTTP header")?;
     let mut lines = text.split("\r\n");
     let req_line = lines.next().ok_or("empty request")?;
+    if req_line.contains('\r') || req_line.contains('\n') {
+        return Err("malformed request line".to_string());
+    }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().ok_or("missing method")?;
     let target = parts.next().ok_or("missing target")?;
     let version = parts.next().unwrap_or("HTTP/1.1");
+    if parts.next().is_some() || !version.starts_with("HTTP/") {
+        return Err("invalid HTTP request line".to_string());
+    }
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(target, 443)?;
@@ -391,9 +478,14 @@ fn parse_proxy_request(raw_head: &[u8]) -> Result<ParsedProxyRequest, String> {
     }
     if !has_host {
         if port == 80 {
-            rewritten.push_str(&format!("Host: {host}\r\n"));
+            let h_fmt = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            rewritten.push_str(&format!("Host: {h_fmt}\r\n"));
         } else {
-            rewritten.push_str(&format!("Host: {host}:{port}\r\n"));
+            rewritten.push_str(&format!("Host: {}\r\n", format_host_port(&host, port)));
         }
     }
     rewritten.push_str("\r\n");
@@ -406,43 +498,94 @@ fn parse_proxy_request(raw_head: &[u8]) -> Result<ParsedProxyRequest, String> {
     })
 }
 
+fn is_valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && !host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?'))
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), String> {
     let authority = authority.trim();
+    if authority.is_empty() {
+        return Err("empty host".to_string());
+    }
     if let Some(rest) = authority.strip_prefix('[') {
         let end = rest.find(']').ok_or("unclosed IPv6 bracket")?;
         let host = rest[..end].to_string();
+        if !is_valid_host(&host) {
+            return Err("invalid IPv6 host".to_string());
+        }
         let after = &rest[end + 1..];
         let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse::<u16>().map_err(|_| "invalid port")?
-        } else {
+            let parsed = p.parse::<u16>().map_err(|_| "invalid port")?;
+            if parsed == 0 {
+                return Err("port must be 1-65535".to_string());
+            }
+            parsed
+        } else if after.is_empty() {
             default_port
+        } else {
+            return Err("unexpected characters after IPv6 bracket".to_string());
         };
         return Ok((host, port));
     }
     if let Some((h, p)) = authority.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return Ok((h.to_string(), port));
+        // Reject unbracketed IPv6 or malformed ports like `example.com:99999`.
+        if h.contains(':') {
+            return Err("IPv6 literals must be bracketed".to_string());
         }
+        let port = p.parse::<u16>().map_err(|_| "invalid port")?;
+        if port == 0 || !is_valid_host(h) {
+            return Err("invalid host or port".to_string());
+        }
+        return Ok((h.to_string(), port));
     }
-    if authority.is_empty() {
-        return Err("empty host".to_string());
+    if !is_valid_host(authority) {
+        return Err("invalid host".to_string());
     }
     Ok((authority.to_string(), default_port))
 }
 
-fn inject_proxy_auth(raw_head: &[u8], auth_header: Option<&str>) -> Vec<u8> {
-    let Some(auth) = auth_header else {
+/// Strip any client-supplied `Proxy-Authorization` (including our local bridge token!)
+/// and optionally inject the upstream HTTP proxy's `Proxy-Authorization` header.
+fn rewrite_upstream_http_proxy_head(raw_head: &[u8], upstream_auth: Option<&str>) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(raw_head) else {
         return raw_head.to_vec();
     };
-    if raw_head.len() >= 4 && &raw_head[raw_head.len() - 4..] == b"\r\n\r\n" {
-        let mut out = Vec::with_capacity(raw_head.len() + auth.len());
-        out.extend_from_slice(&raw_head[..raw_head.len() - 2]);
-        out.extend_from_slice(auth.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out
-    } else {
-        raw_head.to_vec()
+    let mut lines = text.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return raw_head.to_vec();
+    };
+    let mut out = String::with_capacity(raw_head.len() + upstream_auth.map_or(0, str::len));
+    out.push_str(req_line);
+    out.push_str("\r\n");
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, _)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("proxy-authorization") {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
     }
+    if let Some(auth) = upstream_auth {
+        out.push_str(auth);
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
 }
 
 /// RFC 1928 + RFC 1929 SOCKS5 client with remote DNS resolution (ATYP = 0x03).
@@ -454,8 +597,7 @@ fn socks5_connect(
     target_host: &str,
     target_port: u16,
 ) -> io::Result<TcpStream> {
-    let addr = resolve_first(proxy_host, proxy_port)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let addr = resolve_first(proxy_host, proxy_port).map_err(io::Error::other)?;
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
     let _ = s.set_nodelay(true);
     s.set_read_timeout(Some(Duration::from_secs(12)))?;
@@ -463,8 +605,8 @@ fn socks5_connect(
 
     let use_auth = !username.is_empty() || !password.is_empty();
     if use_auth {
-        // Offer No-Auth (0x00) and Username/Password (0x02)
-        s.write_all(&[0x05, 0x02, 0x00, 0x02])?;
+        // Offer Username/Password (0x02) and No-Auth (0x00)
+        s.write_all(&[0x05, 0x02, 0x02, 0x00])?;
     } else {
         s.write_all(&[0x05, 0x01, 0x00])?;
     }
@@ -568,7 +710,12 @@ fn socks5_connect(
             let mut skip = [0u8; 18];
             s.read_exact(&mut skip)?;
         }
-        _ => {}
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported SOCKS5 ATYP 0x{other:02x}"),
+            ));
+        }
     }
 
     let _ = s.set_read_timeout(None);
@@ -642,7 +789,7 @@ mod tests {
             }
         );
 
-        let get_req = b"GET http://example.com:8080/live/ch1.m3u8 HTTP/1.1\r\nHost: example.com:8080\r\nProxy-Connection: keep-alive\r\n\r\n";
+        let get_req = b"GET http://example.com:8080/live/ch1.m3u8 HTTP/1.1\r\nHost: example.com:8080\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic secret\r\n\r\n";
         match parse_proxy_request(get_req).unwrap() {
             ParsedProxyRequest::PlainHttp {
                 host,
@@ -655,8 +802,47 @@ mod tests {
                 let s = String::from_utf8(rewritten_head).unwrap();
                 assert!(s.starts_with("GET /live/ch1.m3u8 HTTP/1.1\r\n"));
                 assert!(!s.contains("Proxy-Connection"));
+                assert!(!s.contains("Proxy-Authorization"));
             }
             _ => panic!("expected PlainHttp"),
         }
+    }
+
+    #[test]
+    fn verifies_proxy_auth_and_strips_local_token_before_upstream() {
+        let expected = base64::engine::general_purpose::STANDARD.encode("aeon:deadbeef");
+        let authed = format!(
+            "GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {expected}\r\n\r\n"
+        );
+        assert!(verify_proxy_basic_auth(authed.as_bytes(), &expected));
+        assert!(!verify_proxy_basic_auth(
+            b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            &expected
+        ));
+        assert!(!verify_proxy_basic_auth(
+            b"GET http://example.com/a HTTP/1.1\r\nProxy-Authorization: Basic d3Jvbmc=\r\n\r\n",
+            &expected
+        ));
+
+        let forwarded = String::from_utf8(rewrite_upstream_http_proxy_head(
+            authed.as_bytes(),
+            Some("Proxy-Authorization: Basic dXBzdHJlYW0=\r\n"),
+        ))
+        .unwrap();
+        assert!(!forwarded.contains(&expected));
+        assert!(forwarded.contains("Proxy-Authorization: Basic dXBzdHJlYW0="));
+    }
+
+    #[test]
+    fn rejects_invalid_ports_and_formats_ipv6_hosts() {
+        assert!(split_host_port("example.com:99999", 80).is_err());
+        assert!(split_host_port("example.com:0", 80).is_err());
+        assert!(split_host_port("bad host:443", 443).is_err());
+        assert_eq!(
+            split_host_port("[2001:db8::1]:8443", 443).unwrap(),
+            ("2001:db8::1".to_string(), 8443)
+        );
+        assert_eq!(format_host_port("2001:db8::1", 8443), "[2001:db8::1]:8443");
+        assert_eq!(format_host_port("example.com", 443), "example.com:443");
     }
 }

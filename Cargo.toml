@@ -1,6 +1,6 @@
 [package]
 name = "aeonflux-player"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 description = "AeonFlux Player — Native cross-platform video & IPTV player built in Rust with libmpv and egui"
 
@@ -15,6 +15,8 @@ ureq = "2.12"
 base64 = "0.22"
 boringtun = "0.7"
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dns", "socket-tcp", "socket-dns"] }
+getrandom = "0.2"
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

@@ -30,6 +30,9 @@ $env:MPV_LIB_DIR = $MpvLibDir
 
 Write-Host "==> Building release binary (Windows x64)..."
 cargo build --release --manifest-path (Join-Path $RootDir "Cargo.toml")
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build failed with exit code $LASTEXITCODE"
+}
 
 if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

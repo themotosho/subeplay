@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ use crate::playlist::{
     is_subtitle_file, LoopMode, MediaItem, MediaKind, Playlist, DEFAULT_STREAM_TITLE,
     DEFAULT_STREAM_URL, GLOBAL_STREAM_TITLE, GLOBAL_STREAM_URL, SAMPLE_STREAMS,
 };
+use crate::security;
 use crate::state::SavedState;
 use crate::vpn::{
     expressvpn, format_bytes, VpnBackend, VpnManager, VpnProfile, VpnRegion, VpnStateUpdate,
@@ -306,19 +308,38 @@ impl AeonFluxApp {
         self.vpn.connect_express_region(region_id, ctx.clone());
     }
 
-    fn disconnect_vpn(&mut self, ctx: &egui::Context) {
-        self.vpn.disconnect_active(ctx.clone());
-        self.player.set_http_proxy(None);
+    fn stop_playback(&mut self) {
+        if let Some(bridge) = self.dash_bridge.take() {
+            bridge.shutdown();
+        }
+        self.player.stop();
+    }
+
+    fn stop_if_kill_switch_active(&mut self, msg: &str) -> bool {
         let playing_network = self.playlist.current_item().is_some_and(|it| {
             it.kind.is_network() || MediaKind::detect(it.active_playback_uri()).is_network()
         });
-        if self.saved.vpn.kill_switch && playing_network && self.player.state.is_loaded {
-            self.player.stop();
-            self.show_osd("VPN disconnecting — Kill Switch stopped stream");
-        } else if matches!(self.vpn.status, VpnStatus::Disconnecting { .. }) {
-            self.show_osd("Disconnecting ExpressVPN…");
+        let playback_active = self.player.state.is_loaded
+            || self.player.state.is_loading
+            || self.dash_bridge.is_some();
+        if self.saved.vpn.kill_switch && !self.vpn.is_connected() && playing_network && playback_active {
+            self.stop_playback();
+            self.show_osd(msg);
+            true
         } else {
-            self.show_osd("VPN disconnected");
+            false
+        }
+    }
+
+    fn disconnect_vpn(&mut self, ctx: &egui::Context) {
+        self.vpn.disconnect_active(ctx.clone());
+        self.player.set_http_proxy(None);
+        if !self.stop_if_kill_switch_active("VPN disconnecting — Kill Switch stopped stream") {
+            if matches!(self.vpn.status, VpnStatus::Disconnecting { .. }) {
+                self.show_osd("Disconnecting ExpressVPN…");
+            } else {
+                self.show_osd("VPN disconnected");
+            }
         }
     }
 
@@ -354,9 +375,8 @@ impl AeonFluxApp {
             }
         }
 
-        if states.is_empty() {
-            self.vpn_selected_state.clear();
-        } else if !self.vpn_selected_state.is_empty() && !states.contains(&self.vpn_selected_state)
+        if states.is_empty()
+            || (!self.vpn_selected_state.is_empty() && !states.contains(&self.vpn_selected_state))
         {
             self.vpn_selected_state.clear();
         }
@@ -656,7 +676,19 @@ impl AeonFluxApp {
         let Some(path) = file else {
             return;
         };
-        match std::fs::read_to_string(&path) {
+        const MAX_WG_CONF_BYTES: u64 = 256 * 1024;
+        let read_res = std::fs::File::open(&path).and_then(|mut f| {
+            let mut buf = Vec::new();
+            f.by_ref().take(MAX_WG_CONF_BYTES + 1).read_to_end(&mut buf)?;
+            if buf.len() as u64 > MAX_WG_CONF_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "File is too large for a WireGuard config (max 256 KB)",
+                ));
+            }
+            String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        });
+        match read_res {
             Ok(text) => {
                 self.vpn_wg_text_input = text;
                 if self.vpn_name_input.trim().is_empty() {
@@ -777,6 +809,12 @@ impl AeonFluxApp {
     ) {
         let trimmed = url.trim().to_string();
         if trimmed.is_empty() {
+            return;
+        }
+        if !security::is_safe_network_stream_url(&trimmed) {
+            self.show_osd(
+                "Unsupported URL scheme — use http://, https://, rtsp://, or rtmp://",
+            );
             return;
         }
         if self.enforce_vpn_kill_switch(&trimmed) {
@@ -1094,16 +1132,14 @@ impl AeonFluxApp {
         }
 
         ctx.input(|i| {
-            if i.key_pressed(Key::Space) {
-                if self.player.state.is_loaded {
-                    self.player.toggle_pause();
-                    let label = if self.player.state.paused {
-                        "Paused"
-                    } else {
-                        "Playing"
-                    };
-                    self.show_osd(label);
-                }
+            if i.key_pressed(Key::Space) && self.player.state.is_loaded {
+                self.player.toggle_pause();
+                let label = if self.player.state.paused {
+                    "Paused"
+                } else {
+                    "Playing"
+                };
+                self.show_osd(label);
             }
             if i.key_pressed(Key::ArrowRight) && self.player.state.is_loaded {
                 let delta = if i.modifiers.shift { 30.0 } else { 5.0 };
@@ -2767,14 +2803,13 @@ impl AeonFluxApp {
                                         if ui.small_button("×").clicked() {
                                             remove_clicked = Some(idx);
                                         }
-                                        if !item.channels.is_empty() {
-                                            if ui
+                                        if !item.channels.is_empty()
+                                            && ui
                                                 .small_button(format!("{} ch", item.channels.len()))
                                                 .on_hover_text("Browse channels in this feed")
                                                 .clicked()
-                                            {
-                                                open_ch_for = Some(idx);
-                                            }
+                                        {
+                                            open_ch_for = Some(idx);
                                         }
                                     });
                                 });
@@ -2848,13 +2883,13 @@ impl AeonFluxApp {
                     {
                         if self.player.state.is_loaded {
                             self.player.toggle_pause();
-                        } else if let Some(idx) = self.playlist.current.or_else(|| {
+                        } else if let Some(idx) = self.playlist.current.or(
                             if self.playlist.items.is_empty() {
                                 None
                             } else {
                                 Some(0)
-                            }
-                        }) {
+                            },
+                        ) {
                             self.play_playlist_index(idx);
                         } else {
                             self.open_file_dialog(ctx);
@@ -2866,7 +2901,7 @@ impl AeonFluxApp {
                         .on_hover_text("Stop")
                         .clicked()
                     {
-                        self.player.stop();
+                        self.stop_playback();
                         self.show_osd("Stopped");
                     }
 
@@ -3226,10 +3261,9 @@ impl AeonFluxApp {
                                                 .items
                                                 .get(idx)
                                                 .is_some_and(|it| it.channels.len() > 1)
+                                                && ui.small_button("Next Channel ⏭").clicked()
                                             {
-                                                if ui.small_button("Next Channel ⏭").clicked() {
-                                                    self.zap_channel(1);
-                                                }
+                                                self.zap_channel(1);
                                             }
                                         }
                                         if ui.small_button("Dismiss").clicked() {
@@ -4069,12 +4103,10 @@ impl AeonFluxApp {
                                             .color(TEXT_MUTED),
                                         );
                                     }
-                                    VpnBackend::LocalProxy {
-                                        local_proxy_url, ..
-                                    } => {
+                                    VpnBackend::LocalProxy { display_addr, .. } => {
                                         ui.label(
                                             RichText::new(format!(
-                                                "Local bridge: {local_proxy_url}   •   ↓ {}   ↑ {}",
+                                                "Local bridge: {display_addr} (authenticated)   •   ↓ {}   ↑ {}",
                                                 format_bytes(rx_bytes),
                                                 format_bytes(tx_bytes)
                                             ))
@@ -4149,16 +4181,9 @@ impl AeonFluxApp {
                         .changed();
                     if ks_changed {
                         self.saved.save();
-                        if self.saved.vpn.kill_switch && !self.vpn.is_connected() {
-                            let playing_network = self.playlist.current_item().is_some_and(|it| {
-                                it.kind.is_network()
-                                    || MediaKind::detect(it.active_playback_uri()).is_network()
-                            });
-                            if playing_network && self.player.state.is_loaded {
-                                self.player.stop();
-                                self.show_osd("Kill Switch enabled — stopped unprotected stream");
-                            }
-                        }
+                        self.stop_if_kill_switch_active(
+                            "Kill Switch enabled — stopped unprotected stream",
+                        );
                     }
 
                     ui.add_space(10.0);
@@ -4837,10 +4862,17 @@ impl AeonFluxApp {
                                         VpnAddTab::Socks5 | VpnAddTab::Http => {
                                             let host = self.vpn_host_input.trim().to_string();
                                             let port = self.vpn_port_input.trim().parse::<u16>();
-                                            if host.is_empty() {
-                                                Err("Enter a proxy hostname or IP address."
+                                            let invalid_host = host.is_empty()
+                                                || host.len() > 255
+                                                || host.chars().any(|c| {
+                                                    c.is_whitespace()
+                                                        || c.is_control()
+                                                        || matches!(c, '/' | '\\' | '@' | '?')
+                                                });
+                                            if invalid_host {
+                                                Err("Enter a valid proxy hostname or IP address."
                                                     .to_string())
-                                            } else if let Ok(port) = port {
+                                            } else if let Some(port) = port.ok().filter(|&p| p > 0) {
                                                 let default_name = format!("{host}:{port}");
                                                 let name = if self.vpn_name_input.trim().is_empty()
                                                 {
@@ -4954,7 +4986,7 @@ impl eframe::App for AeonFluxApp {
         self.poll_feed_probes();
 
         // Poll built-in VPN & ExpressVPN connection / IP check events.
-        if let Some(vpn_update) = self.vpn.poll(ctx) {
+        for vpn_update in self.vpn.poll(ctx) {
             match vpn_update {
                 VpnStateUpdate::Connected {
                     display_name,
@@ -4976,15 +5008,9 @@ impl eframe::App for AeonFluxApp {
                 }
                 VpnStateUpdate::Disconnected { message } => {
                     self.player.set_http_proxy(None);
-                    let playing_network = self.playlist.current_item().is_some_and(|it| {
-                        it.kind.is_network()
-                            || MediaKind::detect(it.active_playback_uri()).is_network()
-                    });
-                    if self.saved.vpn.kill_switch && playing_network && self.player.state.is_loaded
+                    if !self
+                        .stop_if_kill_switch_active("VPN disconnected — Kill Switch stopped stream")
                     {
-                        self.player.stop();
-                        self.show_osd("VPN disconnected — Kill Switch stopped stream");
-                    } else {
                         self.show_osd(message);
                     }
                 }
@@ -4996,7 +5022,9 @@ impl eframe::App for AeonFluxApp {
                 }
                 VpnStateUpdate::Error(msg) => {
                     self.player.set_http_proxy(None);
-                    self.show_osd(format!("VPN error: {msg}"));
+                    if !self.stop_if_kill_switch_active("VPN error — Kill Switch stopped stream") {
+                        self.show_osd(format!("VPN error: {msg}"));
+                    }
                 }
             }
         }

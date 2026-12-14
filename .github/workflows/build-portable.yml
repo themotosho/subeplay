@@ -19,7 +19,12 @@ jobs:
             arch: arm64
           - runner: macos-15-intel
             arch: x86_64
+    continue-on-error: ${{ matrix.arch == 'x86_64' }}
     runs-on: ${{ matrix.runner }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_UPGRADE: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

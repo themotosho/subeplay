@@ -279,7 +279,12 @@ codesign --force --deep --sign - "$APP_DIR"
 
 echo "==> Creating portable archive $ZIP_PATH..."
 rm -f "$ZIP_PATH"
-(cd "$OUT_ROOT" && ditto -c -k --sequesterRsrc "$APP_NAME" "$ZIP_PATH")
+(cd "$OUT_ROOT" && ditto -c -k --sequesterRsrc --keepParent "$APP_NAME" "$ZIP_PATH")
+ZIP_ENTRIES="$(unzip -Z1 "$ZIP_PATH")"
+if ! grep -qxF "${APP_NAME}/Contents/MacOS/${BIN_NAME}" <<< "$ZIP_ENTRIES"; then
+    echo "ERROR: $ZIP_PATH is missing ${APP_NAME}/ top-level bundle directory!" >&2
+    exit 1
+fi
 
 echo "==> Done!"
 echo "    Portable app: $APP_DIR"

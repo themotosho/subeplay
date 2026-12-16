@@ -274,12 +274,66 @@ if bad:
 print(f"Bundled {len(bundled)} dynamic libraries with 0 external Homebrew/local references.")
 PY
 
-echo "==> Ad-hoc code signing bundle..."
-codesign --force --deep --sign - "$APP_DIR"
+# Report minimum macOS version required across bundled dylibs and sync Info.plist
+MAX_MINOS="$(python3 - "$APP_DIR/Contents/MacOS/$BIN_NAME" "$APP_DIR/Contents/Frameworks" <<'PY'
+import glob, os, re, subprocess, sys
+
+exe_path, fw_dir = sys.argv[1], sys.argv[2]
+files = [exe_path] + sorted(glob.glob(os.path.join(fw_dir, "*.dylib")))
+best = (12, 0)
+for f in files:
+    out = subprocess.check_output(["otool", "-l", f], text=True)
+    m = re.search(r"minos\s+(\d+)\.(\d+)", out)
+    if m:
+        ver = (int(m.group(1)), int(m.group(2)))
+        if ver > best:
+            best = ver
+print(f"{best[0]}.{best[1]}")
+PY
+)"
+/usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion ${MAX_MINOS}" "$APP_DIR/Contents/Info.plist"
+echo "==> Bundled minimum macOS version (LSMinimumSystemVersion): ${MAX_MINOS}"
+
+ENTITLEMENTS="$ROOT_DIR/scripts/macos-entitlements.plist"
+SIGN_ID="${APPLE_SIGNING_IDENTITY:-}"
+
+if [ -n "$SIGN_ID" ]; then
+    echo "==> Signing bundle inside-out with Developer ID ($SIGN_ID) + Hardened Runtime..."
+    find "$APP_DIR/Contents/Frameworks" -type f -name "*.dylib" -print0 | while IFS= read -r -d '' dylib; do
+        codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$dylib"
+    done
+    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP_DIR/Contents/MacOS/$BIN_NAME"
+    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP_DIR"
+else
+    echo "==> Ad-hoc code signing bundle inside-out (no APPLE_SIGNING_IDENTITY set)..."
+    find "$APP_DIR/Contents/Frameworks" -type f -name "*.dylib" -print0 | while IFS= read -r -d '' dylib; do
+        codesign --force --sign - "$dylib"
+    done
+    codesign --force --sign - "$APP_DIR/Contents/MacOS/$BIN_NAME"
+    codesign --force --sign - "$APP_DIR"
+fi
+
+codesign --verify --deep --strict "$APP_DIR"
 
 echo "==> Creating portable archive $ZIP_PATH..."
 rm -f "$ZIP_PATH"
 (cd "$OUT_ROOT" && ditto -c -k --sequesterRsrc --keepParent "$APP_NAME" "$ZIP_PATH")
+
+if [ -n "$SIGN_ID" ] && [ -n "${APPLE_NOTARY_KEY_PATH:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
+    echo "==> Submitting to Apple Notarization service..."
+    xcrun notarytool submit "$ZIP_PATH" \
+        --key "$APPLE_NOTARY_KEY_PATH" \
+        --key-id "$APPLE_NOTARY_KEY_ID" \
+        --issuer "$APPLE_NOTARY_ISSUER_ID" \
+        --wait
+    echo "==> Stapling notarization ticket to $APP_NAME..."
+    xcrun stapler staple "$APP_DIR"
+    xcrun stapler validate "$APP_DIR"
+    spctl --assess --type execute --verbose=2 "$APP_DIR"
+    rm -f "$ZIP_PATH"
+    (cd "$OUT_ROOT" && ditto -c -k --sequesterRsrc --keepParent "$APP_NAME" "$ZIP_PATH")
+fi
+
 ZIP_ENTRIES="$(unzip -Z1 "$ZIP_PATH")"
 if ! grep -qxF "${APP_NAME}/Contents/MacOS/${BIN_NAME}" <<< "$ZIP_ENTRIES"; then
     echo "ERROR: $ZIP_PATH is missing ${APP_NAME}/ top-level bundle directory!" >&2

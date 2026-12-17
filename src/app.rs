@@ -10,7 +10,9 @@ use eframe::egui::{
     RichText, Sense, Stroke, Vec2, ViewportCommand,
 };
 
-use crate::channels::{looks_like_playlist_feed, probe_feed_channels, FeedChannel};
+use crate::channels::{
+    looks_like_playlist_feed, probe_feed_channels, rewrite_famelack_page_url, FeedChannel,
+};
 use crate::dash_bridge::{is_dash_mpd_url, DashToHlsBridge};
 use crate::mpv::{
     AspectOverride, DeinterlaceMode, GlVideoRenderer, HwdecMode, MpvPlayer, PlayerEvent,
@@ -18,7 +20,8 @@ use crate::mpv::{
 };
 use crate::playlist::{
     is_subtitle_file, LoopMode, MediaItem, MediaKind, Playlist, DEFAULT_STREAM_TITLE,
-    DEFAULT_STREAM_URL, GLOBAL_STREAM_TITLE, GLOBAL_STREAM_URL, SAMPLE_STREAMS,
+    DEFAULT_STREAM_URL, FAMELACK_GLOBAL_TITLE, FAMELACK_GLOBAL_URL, FAMELACK_JP_TITLE,
+    FAMELACK_JP_URL, GLOBAL_STREAM_TITLE, GLOBAL_STREAM_URL, SAMPLE_STREAMS,
 };
 use crate::security;
 use crate::state::SavedState;
@@ -26,6 +29,7 @@ use crate::vpn::{
     expressvpn, format_bytes, VpnBackend, VpnManager, VpnProfile, VpnRegion, VpnStateUpdate,
     VpnStatus, WireGuardConfig, EXPRESS_PROTOCOLS,
 };
+use crate::youtube::{self, ResolvedYouTubeStream};
 
 // Apple-inspired Liquid Glass & macOS Dark Vibrancy palette
 const BG_CANVAS: Color32 = Color32::from_rgb(7, 8, 13);
@@ -71,20 +75,36 @@ struct FeedProbeResult {
     playlist_idx: usize,
     uri: String,
     play_now: bool,
+    initial_channel_id: Option<String>,
     channels: Option<Vec<FeedChannel>>,
 }
 
+struct YouTubeResolveResult {
+    seq: u64,
+    source_uri: String,
+    display_name: String,
+    is_channel_switch: bool,
+    result: Result<ResolvedYouTubeStream, String>,
+}
+
 pub struct AeonFluxApp {
+    egui_ctx: egui::Context,
     player: MpvPlayer,
     renderer: Arc<Mutex<GlVideoRenderer>>,
     playlist: Playlist,
     saved: SavedState,
 
-    // Async multi-channel M3U / PLS feed probing
+    // Async multi-channel M3U / PLS / Famelack JSON feed probing
     probe_tx: Sender<FeedProbeResult>,
     probe_rx: Receiver<FeedProbeResult>,
     probing_feeds: usize,
     pending_default_stream_idx: Option<usize>,
+
+    // Async built-in YouTube Live HLS resolution
+    yt_tx: Sender<YouTubeResolveResult>,
+    yt_rx: Receiver<YouTubeResolveResult>,
+    playback_request_seq: u64,
+    resolving_youtube: bool,
 
     // Built-in VPN (ExpressVPN Country/State/City + WireGuard userspace / SOCKS5 / HTTP proxy)
     vpn: VpnManager,
@@ -141,6 +161,7 @@ impl AeonFluxApp {
         let player = MpvPlayer::new(saved.volume, &saved.network)?;
         let renderer = Arc::new(Mutex::new(GlVideoRenderer::new(player.raw_handle())));
         let (probe_tx, probe_rx) = mpsc::channel();
+        let (yt_tx, yt_rx) = mpsc::channel();
 
         let vpn = VpnManager::new();
         let default_modal_tab = if vpn.has_expressvpn() {
@@ -157,6 +178,7 @@ impl AeonFluxApp {
         let initial_region = saved.vpn.last_region_id.clone().unwrap_or_default();
 
         let mut app = Self {
+            egui_ctx: cc.egui_ctx.clone(),
             player,
             renderer,
             playlist: Playlist::new(),
@@ -165,6 +187,10 @@ impl AeonFluxApp {
             probe_rx,
             probing_feeds: 0,
             pending_default_stream_idx: None,
+            yt_tx,
+            yt_rx,
+            playback_request_seq: 0,
+            resolving_youtube: false,
             vpn,
             dash_bridge: None,
             show_vpn_modal: false,
@@ -212,30 +238,59 @@ impl AeonFluxApp {
 
         if !initial_targets.is_empty() {
             let mut first_idx = None;
+            let mut first_initial_channel = None;
             for target in initial_targets {
-                let item = MediaItem::from_uri(target, None);
+                let (uri, custom_title, initial_ch) =
+                    if let Some(famelack) = rewrite_famelack_page_url(&target) {
+                        (
+                            famelack.feed_url,
+                            Some(famelack.default_title),
+                            famelack.initial_channel_id,
+                        )
+                    } else {
+                        (target, None, None)
+                    };
+                let item = MediaItem::from_uri(uri, custom_title);
                 let idx = app.playlist.push(item);
                 if first_idx.is_none() {
                     first_idx = Some(idx);
+                    first_initial_channel = initial_ch;
                 }
             }
             if let Some(idx) = first_idx {
-                app.start_or_probe_item(&cc.egui_ctx, idx, true);
+                app.start_or_probe_item_with_target(
+                    &cc.egui_ctx,
+                    idx,
+                    true,
+                    first_initial_channel,
+                );
             }
         } else {
-            // Default to the Japanese live TV feed on startup, and also include Global Live TV
-            // (all countries & categories) as a ready 1-click selectable feed.
+            // Default to the Japanese live TV feed on startup, and also include Famelack Japan,
+            // Global Live TV, and Famelack Global TV as ready 1-click selectable feeds.
             let default_item = MediaItem::from_uri(
                 DEFAULT_STREAM_URL,
                 Some(DEFAULT_STREAM_TITLE.to_string()),
             );
             let idx = app.playlist.push(default_item);
 
+            let famelack_jp_item = MediaItem::from_uri(
+                FAMELACK_JP_URL,
+                Some(FAMELACK_JP_TITLE.to_string()),
+            );
+            app.playlist.push(famelack_jp_item);
+
             let global_item = MediaItem::from_uri(
                 GLOBAL_STREAM_URL,
                 Some(GLOBAL_STREAM_TITLE.to_string()),
             );
             app.playlist.push(global_item);
+
+            let famelack_global_item = MediaItem::from_uri(
+                FAMELACK_GLOBAL_URL,
+                Some(FAMELACK_GLOBAL_TITLE.to_string()),
+            );
+            app.playlist.push(famelack_global_item);
 
             if app.saved.vpn.kill_switch {
                 // Wait for ExpressVPN / VPN connection before probing when Kill Switch is active.
@@ -309,6 +364,8 @@ impl AeonFluxApp {
     }
 
     fn stop_playback(&mut self) {
+        self.playback_request_seq = self.playback_request_seq.wrapping_add(1);
+        self.resolving_youtube = false;
         if let Some(bridge) = self.dash_bridge.take() {
             bridge.shutdown();
         }
@@ -321,7 +378,8 @@ impl AeonFluxApp {
         });
         let playback_active = self.player.state.is_loaded
             || self.player.state.is_loading
-            || self.dash_bridge.is_some();
+            || self.dash_bridge.is_some()
+            || self.resolving_youtube;
         if self.saved.vpn.kill_switch && !self.vpn.is_connected() && playing_network && playback_active {
             self.stop_playback();
             self.show_osd(msg);
@@ -735,6 +793,7 @@ impl AeonFluxApp {
                 &[
                     "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "flv", "wmv", "ogv",
                     "mp3", "flac", "wav", "aac", "ogg", "m4a", "opus", "m3u", "m3u8", "pls",
+                    "json",
                 ],
             )
             .add_filter("All Files", &["*"])
@@ -807,19 +866,37 @@ impl AeonFluxApp {
         title: Option<String>,
         play_now: bool,
     ) {
-        let trimmed = url.trim().to_string();
-        if trimmed.is_empty() {
+        let raw_trimmed = url.trim().to_string();
+        if raw_trimmed.is_empty() {
             return;
         }
-        if !security::is_safe_network_stream_url(&trimmed) {
+        if !security::is_safe_network_stream_url(&raw_trimmed) {
             self.show_osd(
                 "Unsupported URL scheme — use http://, https://, rtsp://, or rtmp://",
             );
             return;
         }
-        if self.enforce_vpn_kill_switch(&trimmed) {
+        if self.enforce_vpn_kill_switch(&raw_trimmed) {
             return;
         }
+
+        // Automatically map `famelack.com/tv/<country>[/<nanoid>]` page links into their
+        // backing JSON channel feed and preserve the target channel nanoid for auto-selection.
+        let (trimmed, effective_title, initial_channel_id) =
+            if let Some(famelack) = rewrite_famelack_page_url(&raw_trimmed) {
+                let chosen_title = match title {
+                    Some(t) if !t.trim().is_empty() => Some(t),
+                    _ => Some(famelack.default_title),
+                };
+                (
+                    famelack.feed_url,
+                    chosen_title,
+                    famelack.initial_channel_id,
+                )
+            } else {
+                (raw_trimmed, title, None)
+            };
+
         self.player
             .apply_stream_options(&trimmed, &self.saved.network, None);
         self.player.set_http_proxy(self.vpn.active_proxy_url());
@@ -829,20 +906,30 @@ impl AeonFluxApp {
             self.saved.record_stream(&trimmed, &existing_title);
             existing
         } else {
-            let item = MediaItem::from_uri(trimmed, title);
+            let item = MediaItem::from_uri(trimmed, effective_title);
             self.saved.record_stream(&item.uri, &item.title);
             self.playlist.push(item)
         };
         let should_play = play_now || !self.player.state.is_loaded;
-        self.start_or_probe_item(ctx, idx, should_play);
+        self.start_or_probe_item_with_target(ctx, idx, should_play, initial_channel_id);
         if !should_play {
             self.show_osd("Stream added to playlist");
         }
     }
 
-    /// Probes M3U/M3U8/PLS feeds on a background thread so multi-channel IPTV playlists are
-    /// parsed into selectable channels without blocking the UI; regular streams play immediately.
+    /// Probes M3U/M3U8/PLS/Famelack JSON feeds on a background thread so multi-channel IPTV
+    /// playlists are parsed into selectable channels without blocking the UI; regular streams play immediately.
     fn start_or_probe_item(&mut self, ctx: &egui::Context, idx: usize, play_now: bool) {
+        self.start_or_probe_item_with_target(ctx, idx, play_now, None);
+    }
+
+    fn start_or_probe_item_with_target(
+        &mut self,
+        ctx: &egui::Context,
+        idx: usize,
+        play_now: bool,
+        initial_channel_id: Option<String>,
+    ) {
         let Some((uri, title, has_channels)) = self
             .playlist
             .items
@@ -877,11 +964,30 @@ impl AeonFluxApp {
                     playlist_idx: idx,
                     uri,
                     play_now,
+                    initial_channel_id,
                     channels,
                 });
                 egui_ctx.request_repaint();
             });
             return;
+        }
+
+        if has_channels {
+            if let Some(ref target_id) = initial_channel_id {
+                if let Some(ch_idx) = self.playlist.items.get(idx).and_then(|it| {
+                    it.channels
+                        .iter()
+                        .position(|c| c.tvg_id.as_deref() == Some(target_id.as_str()))
+                }) {
+                    self.show_channels = true;
+                    if play_now {
+                        self.select_feed_channel(idx, ch_idx);
+                    } else if let Some(it) = self.playlist.items.get_mut(idx) {
+                        it.active_channel = Some(ch_idx);
+                    }
+                    return;
+                }
+            }
         }
 
         if play_now {
@@ -901,7 +1007,15 @@ impl AeonFluxApp {
             }
             if let Some(channels) = res.channels {
                 let count = channels.len();
+                let matched_idx = res.initial_channel_id.as_deref().and_then(|target_id| {
+                    channels
+                        .iter()
+                        .position(|c| c.tvg_id.as_deref() == Some(target_id))
+                });
                 item.set_channels(channels);
+                if let Some(ch_idx) = matched_idx {
+                    item.active_channel = Some(ch_idx);
+                }
                 self.channel_country_filter = None;
                 self.channel_group_filter = None;
                 self.channel_search.clear();
@@ -914,6 +1028,149 @@ impl AeonFluxApp {
                 // Not an IPTV M3U list (e.g. HLS manifest): hand directly to libmpv.
                 self.play_playlist_index(res.playlist_idx);
             }
+        }
+    }
+
+    fn poll_youtube_resolutions(&mut self) {
+        while let Ok(res) = self.yt_rx.try_recv() {
+            // Discard stale resolutions if the user switched channels or stopped playback.
+            if res.seq != self.playback_request_seq {
+                continue;
+            }
+            self.resolving_youtube = false;
+            if self.vpn_blocks_network() {
+                self.show_osd("VPN Kill Switch active — connect VPN first");
+                self.show_vpn_modal = true;
+                continue;
+            }
+            match res.result {
+                Ok(resolved) => {
+                    let hdrs = StreamHeaders {
+                        user_agent: Some(resolved.user_agent),
+                        referrer: None,
+                        origin: None,
+                    };
+                    self.player.apply_stream_options(
+                        &resolved.playback_url,
+                        &self.saved.network,
+                        Some(&hdrs),
+                    );
+                    self.player.set_http_proxy(self.vpn.active_proxy_url());
+                    if let Err(err) = self.player.load_media(&resolved.playback_url) {
+                        self.working_channels.remove(&res.source_uri);
+                        self.saved.mark_channel_failed(&res.source_uri, &err);
+                        self.player.state.last_error = Some(err.clone());
+                        let prefix = if res.is_channel_switch {
+                            "Channel error"
+                        } else {
+                            "Error"
+                        };
+                        self.show_osd(format!("{prefix}: {err}"));
+                    } else {
+                        if let Ok(r) = self.renderer.lock() {
+                            r.mark_dirty();
+                        }
+                        let suffix = resolved
+                            .quality_label
+                            .as_deref()
+                            .map(|q| format!(" ({q})"))
+                            .unwrap_or_default();
+                        let prefix = if res.is_channel_switch {
+                            "Channel"
+                        } else {
+                            "Loading"
+                        };
+                        self.show_osd(format!("{prefix}: {}{suffix}", res.display_name));
+                    }
+                }
+                Err(err) => {
+                    self.working_channels.remove(&res.source_uri);
+                    self.saved.mark_channel_failed(&res.source_uri, &err);
+                    self.player.state.last_error = Some(err.clone());
+                    self.show_osd(format!("{}: {err}", res.display_name));
+                }
+            }
+        }
+    }
+
+    fn dispatch_playback(
+        &mut self,
+        target_uri: &str,
+        headers: Option<&StreamHeaders>,
+        display_name: &str,
+        is_network: bool,
+        is_channel_switch: bool,
+    ) {
+        self.playback_request_seq = self.playback_request_seq.wrapping_add(1);
+        self.resolving_youtube = false;
+
+        if youtube::is_youtube_url(target_uri) {
+            if let Some(prev) = self.dash_bridge.take() {
+                prev.shutdown();
+            }
+            let seq = self.playback_request_seq;
+            let source_uri = target_uri.to_string();
+            let proxy = self.vpn.active_proxy_url().map(str::to_string);
+            let display = display_name.to_string();
+            let tx = self.yt_tx.clone();
+            let egui_ctx = self.egui_ctx.clone();
+            self.resolving_youtube = true;
+            self.show_osd(format!("Resolving YouTube Live: {display}…"));
+            std::thread::spawn(move || {
+                let result = youtube::resolve_youtube_stream(&source_uri, proxy.as_deref());
+                let _ = tx.send(YouTubeResolveResult {
+                    seq,
+                    source_uri,
+                    display_name: display,
+                    is_channel_switch,
+                    result,
+                });
+                egui_ctx.request_repaint();
+            });
+            return;
+        }
+
+        let playback_uri = match self.prepare_playback_uri(target_uri, headers) {
+            Ok(u) => u,
+            Err(err) => {
+                self.player.state.last_error = Some(err.clone());
+                let prefix = if is_channel_switch {
+                    "Channel error"
+                } else {
+                    "Error"
+                };
+                self.show_osd(format!("{prefix}: {err}"));
+                return;
+            }
+        };
+        if is_network {
+            self.player
+                .apply_stream_options(&playback_uri, &self.saved.network, headers);
+            if is_dash_mpd_url(target_uri) {
+                // Localhost bridge handles upstream proxy directly; keep libmpv direct for 127.0.0.1.
+                self.player.set_http_proxy(None);
+            } else {
+                self.player.set_http_proxy(self.vpn.active_proxy_url());
+            }
+        }
+        if let Err(err) = self.player.load_media(&playback_uri) {
+            self.player.state.last_error = Some(err.clone());
+            let prefix = if is_channel_switch {
+                "Channel error"
+            } else {
+                "Error"
+            };
+            self.show_osd(format!("{prefix}: {err}"));
+        } else {
+            if let Ok(r) = self.renderer.lock() {
+                r.mark_dirty();
+            }
+            let prefix = if is_channel_switch {
+                "Channel"
+            } else {
+                "Loading"
+            };
+            self.show_osd(format!("{prefix}: {display_name}"));
         }
     }
 
@@ -958,34 +1215,9 @@ impl AeonFluxApp {
                 referrer: ch.referrer.clone(),
                 origin: ch.origin.clone(),
             });
-        let playback_uri = match self.prepare_playback_uri(&target_uri, headers.as_ref()) {
-            Ok(u) => u,
-            Err(err) => {
-                self.player.state.last_error = Some(err.clone());
-                self.show_osd(format!("Error: {err}"));
-                return;
-            }
-        };
-        if item.kind.is_network() || MediaKind::detect(&target_uri).is_network() {
-            self.player
-                .apply_stream_options(&playback_uri, &self.saved.network, headers.as_ref());
-            if is_dash_mpd_url(&target_uri) {
-                // Localhost bridge handles upstream proxy directly; keep libmpv direct for 127.0.0.1.
-                self.player.set_http_proxy(None);
-            } else {
-                self.player.set_http_proxy(self.vpn.active_proxy_url());
-            }
-        }
+        let is_network = item.kind.is_network() || MediaKind::detect(&target_uri).is_network();
         let display_name = item.active_display_title();
-        if let Err(err) = self.player.load_media(&playback_uri) {
-            self.player.state.last_error = Some(err.clone());
-            self.show_osd(format!("Error: {err}"));
-        } else {
-            if let Ok(r) = self.renderer.lock() {
-                r.mark_dirty();
-            }
-            self.show_osd(format!("Loading: {display_name}"));
-        }
+        self.dispatch_playback(&target_uri, headers.as_ref(), &display_name, is_network, false);
     }
 
     fn select_feed_channel(&mut self, playlist_idx: usize, channel_idx: usize) {
@@ -1010,30 +1242,7 @@ impl AeonFluxApp {
             referrer: ch.referrer,
             origin: ch.origin,
         };
-        let playback_uri = match self.prepare_playback_uri(&ch_url, Some(&headers)) {
-            Ok(u) => u,
-            Err(err) => {
-                self.player.state.last_error = Some(err.clone());
-                self.show_osd(format!("Channel error: {err}"));
-                return;
-            }
-        };
-        self.player
-            .apply_stream_options(&playback_uri, &self.saved.network, Some(&headers));
-        if is_dash_mpd_url(&ch_url) {
-            self.player.set_http_proxy(None);
-        } else {
-            self.player.set_http_proxy(self.vpn.active_proxy_url());
-        }
-        if let Err(err) = self.player.load_media(&playback_uri) {
-            self.player.state.last_error = Some(err.clone());
-            self.show_osd(format!("Channel error: {err}"));
-        } else {
-            if let Ok(r) = self.renderer.lock() {
-                r.mark_dirty();
-            }
-            self.show_osd(format!("Channel: {ch_name}"));
-        }
+        self.dispatch_playback(&ch_url, Some(&headers), &ch_name, true, true);
     }
 
     /// Zap forward or backward through channels on the active stream/feed (PageUp / PageDown).
@@ -2106,6 +2315,8 @@ impl AeonFluxApp {
 
                                 // Quick-tap pills for popular categories present in this feed/country
                                 const FEATURED_TYPES: &[&str] = &[
+                                    "Direct HLS",
+                                    "YouTube Live",
                                     "Sports",
                                     "News",
                                     "Movies",
@@ -3506,7 +3717,7 @@ impl AeonFluxApp {
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
-                        "Enter a stream or multi-channel feed URL (M3U/M3U8 IPTV, multi-program MPEG-TS, HLS, RTSP, RTMP, PLS):",
+                        "Enter a stream or channel feed URL (M3U/PLS, Famelack, YouTube Live, HLS, MPEG-DASH, RTSP, RTMP):",
                     )
                     .size(12.5)
                     .color(TEXT_MUTED),
@@ -3516,7 +3727,7 @@ impl AeonFluxApp {
                 let url_edit = ui.add_sized(
                     Vec2::new(ui.available_width(), 28.0),
                     egui::TextEdit::singleline(&mut self.stream_url_input)
-                        .hint_text("https://example.com/channels.m3u  or  rtsp://192.168.1.50:554/stream")
+                        .hint_text("https://famelack.com/tv/jp/...  or  https://example.com/channels.m3u")
                         .font(FontId::monospace(12.5)),
                 );
                 if self.focus_stream_input {
@@ -4982,8 +5193,11 @@ impl eframe::App for AeonFluxApp {
             }
         }
 
-        // Handle completed background multi-channel M3U / PLS feed probes.
+        // Handle completed background multi-channel M3U / PLS / Famelack JSON feed probes.
         self.poll_feed_probes();
+
+        // Handle completed background YouTube Live HLS resolutions.
+        self.poll_youtube_resolutions();
 
         // Poll built-in VPN & ExpressVPN connection / IP check events.
         for vpn_update in self.vpn.poll(ctx) {
@@ -5130,6 +5344,7 @@ impl eframe::App for AeonFluxApp {
         if self.player.state.is_loading
             || self.player.state.buffering
             || self.probing_feeds > 0
+            || self.resolving_youtube
             || has_osd
             || vpn_busy
         {

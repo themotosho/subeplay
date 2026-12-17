@@ -274,8 +274,16 @@ pub struct SampleStream {
 pub const DEFAULT_STREAM_TITLE: &str = "Japan Live TV";
 pub const DEFAULT_STREAM_URL: &str = "https://iptv-org.github.io/iptv/countries/jp.m3u";
 
+pub const FAMELACK_JP_TITLE: &str = "Famelack Japan Live TV";
+pub const FAMELACK_JP_URL: &str =
+    "https://raw.githubusercontent.com/famelack/famelack-data/main/tv/countries/jp.json";
+
 pub const GLOBAL_STREAM_TITLE: &str = "Global Live TV (All Countries)";
 pub const GLOBAL_STREAM_URL: &str = "https://iptv-org.github.io/iptv/index.m3u";
+
+pub const FAMELACK_GLOBAL_TITLE: &str = "Famelack Global TV (All Countries)";
+pub const FAMELACK_GLOBAL_URL: &str =
+    "https://raw.githubusercontent.com/famelack/famelack-data/main/tv/categories/all.json";
 
 pub const SAMPLE_STREAMS: &[SampleStream] = &[
     SampleStream {
@@ -284,9 +292,19 @@ pub const SAMPLE_STREAMS: &[SampleStream] = &[
         url: DEFAULT_STREAM_URL,
     },
     SampleStream {
+        name: "Famelack Japan Live TV (33 Live)",
+        tag: "TV",
+        url: FAMELACK_JP_URL,
+    },
+    SampleStream {
         name: "Global Live TV (All Countries)",
         tag: "IPTV",
         url: GLOBAL_STREAM_URL,
+    },
+    SampleStream {
+        name: "Famelack Global TV (7,300+ Live)",
+        tag: "TV",
+        url: FAMELACK_GLOBAL_URL,
     },
     SampleStream {
         name: "Big Buck Bunny (5 Streams / Qualities)",

@@ -6,8 +6,18 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::security;
+use crate::youtube;
 
 const MAX_FEED_BYTES: u64 = 24 * 1024 * 1024;
+const FAMELACK_RAW_BASE: &str =
+    "https://raw.githubusercontent.com/famelack/famelack-data/main/tv";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamelackTarget {
+    pub feed_url: String,
+    pub default_title: String,
+    pub initial_channel_id: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedChannel {
@@ -63,15 +73,110 @@ impl FeedChannel {
     }
 }
 
+/// Maps a `famelack.com/tv/...` web URL (e.g. `https://famelack.com/tv/jp/5AwBtXUe7BPXia`)
+/// into its backing open-source JSON channel feed and optional initial channel nanoid.
+pub fn rewrite_famelack_page_url(uri: &str) -> Option<FamelackTarget> {
+    let trimmed = uri.trim();
+    if !security::is_safe_http_url(trimmed) {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://")?.1;
+    let (authority, rest) = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(host.as_str(), "famelack.com" | "www.famelack.com") {
+        return None;
+    }
+
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    if segs.is_empty() || (segs.len() == 1 && segs[0].eq_ignore_ascii_case("tv")) {
+        return Some(FamelackTarget {
+            feed_url: format!("{FAMELACK_RAW_BASE}/categories/all.json"),
+            default_title: "Famelack Global Live TV".to_string(),
+            initial_channel_id: None,
+        });
+    }
+
+    if !segs[0].eq_ignore_ascii_case("tv") {
+        return None;
+    }
+
+    // `/tv/categories/<slug>`
+    if segs.len() >= 3 && segs[1].eq_ignore_ascii_case("categories") {
+        let slug = segs[2].to_ascii_lowercase();
+        if !slug.is_empty()
+            && slug.len() <= 32
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            let title = if slug == "all" {
+                "Famelack Global Live TV".to_string()
+            } else {
+                format!("Famelack {} TV", capitalize_ascii(&slug))
+            };
+            return Some(FamelackTarget {
+                feed_url: format!("{FAMELACK_RAW_BASE}/categories/{slug}.json"),
+                default_title: title,
+                initial_channel_id: None,
+            });
+        }
+        return None;
+    }
+
+    // `/tv/<cc>` or `/tv/<cc>/<nanoid>`
+    let cc_raw = segs[1];
+    if let Some((iso, country_name)) = normalize_country_code(cc_raw) {
+        let cc_lower = iso.to_ascii_lowercase();
+        let initial_channel_id = segs.get(2).and_then(|id| {
+            let valid = (4..=32).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            valid.then(|| (*id).to_string())
+        });
+        return Some(FamelackTarget {
+            feed_url: format!("{FAMELACK_RAW_BASE}/countries/{cc_lower}.json"),
+            default_title: format!("Famelack {country_name} Live TV"),
+            initial_channel_id,
+        });
+    }
+
+    None
+}
+
+fn capitalize_ascii(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
 /// Heuristic: returns true if a URI or local path might be a multi-channel playlist feed
-/// (M3U / M3U8 / PLS) worth probing before passing straight to libmpv.
+/// (M3U / M3U8 / PLS / Famelack JSON) worth probing before passing straight to libmpv.
 pub fn looks_like_playlist_feed(uri: &str) -> bool {
     let lower = uri.trim().to_ascii_lowercase();
     let without_query = lower.split('?').next().unwrap_or(&lower);
     if without_query.ends_with(".m3u")
         || without_query.ends_with(".m3u8")
         || without_query.ends_with(".pls")
+        || without_query.ends_with(".json")
     {
+        return true;
+    }
+    if rewrite_famelack_page_url(uri).is_some() {
         return true;
     }
     lower.contains("type=m3u")
@@ -80,14 +185,19 @@ pub fn looks_like_playlist_feed(uri: &str) -> bool {
         || lower.contains("/playlist.m3u")
 }
 
-/// Fetch or read a feed URI and parse channels if it is a multi-channel M3U / PLS playlist.
+/// Fetch or read a feed URI and parse channels if it is a multi-channel M3U / PLS / Famelack JSON playlist.
 /// Returns `Ok(Some(channels))` for multi-channel feeds, `Ok(None)` for regular HLS / media streams.
 pub fn probe_feed_channels(
     uri: &str,
     user_agent: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<Option<Vec<FeedChannel>>, String> {
-    let trimmed = uri.trim();
+    let rewritten = rewrite_famelack_page_url(uri);
+    let effective_uri = rewritten
+        .as_ref()
+        .map(|t| t.feed_url.as_str())
+        .unwrap_or(uri);
+    let trimmed = effective_uri.trim();
     let lower = trimmed.to_ascii_lowercase();
 
     let text = if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -111,6 +221,7 @@ pub fn probe_feed_channels(
             let looks_text = ct_low.contains("mpegurl")
                 || ct_low.contains("m3u")
                 || ct_low.contains("scpls")
+                || ct_low.contains("json")
                 || ct_low.contains("text/")
                 || ct_low.contains("octet-stream")
                 || ct_low.contains("application/vnd.apple");
@@ -149,6 +260,12 @@ pub fn probe_feed_channels(
         None
     };
 
+    if let Some(channels) = parse_famelack_json_channels(&text, base) {
+        if !channels.is_empty() {
+            return Ok(Some(channels));
+        }
+    }
+
     if let Some(channels) = parse_m3u_channels(&text, base) {
         if !channels.is_empty() {
             return Ok(Some(channels));
@@ -162,6 +279,134 @@ pub fn probe_feed_channels(
     }
 
     Ok(None)
+}
+
+#[derive(Debug, Deserialize)]
+struct FamelackChannelEntry {
+    #[serde(default)]
+    nanoid: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    sources: FamelackSources,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default, rename = "isGeoBlocked")]
+    is_geo_blocked: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FamelackSources {
+    #[serde(default)]
+    streams: Option<Vec<String>>,
+    #[serde(default)]
+    youtube: Option<Vec<String>>,
+}
+
+/// Parses Famelack JSON channel lists (`famelack/famelack-data`, e.g. `tv/countries/jp.json`
+/// and `tv/categories/all.json`). Prefers direct HLS stream URLs when available and falls back
+/// to validated YouTube Live watch URLs resolved natively at playback time.
+pub fn parse_famelack_json_channels(
+    content: &str,
+    base_url: Option<&str>,
+) -> Option<Vec<FeedChannel>> {
+    let trimmed_start = content.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed_start.starts_with('[') {
+        return None;
+    }
+
+    let entries: Vec<FamelackChannelEntry> = serde_json::from_str(trimmed_start).ok()?;
+    let feed_category = base_url.and_then(infer_famelack_category_from_url);
+
+    let mut channels = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let direct_stream = entry
+            .sources
+            .streams
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| s.trim())
+            .find(|u| security::is_safe_network_stream_url(u))
+            .map(str::to_string);
+
+        let youtube_stream = entry
+            .sources
+            .youtube
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find_map(|u| youtube::extract_youtube_video_id(u))
+            .map(|id| youtube::canonical_watch_url(&id));
+
+        let (url, source_tag) = match (direct_stream, youtube_stream) {
+            (Some(s), _) => (s, "Direct HLS"),
+            (None, Some(yt)) => (yt, "YouTube Live"),
+            (None, None) => continue,
+        };
+
+        let name = entry.name.trim();
+        let name = if name.is_empty() {
+            format!("Channel {}", channels.len() + 1)
+        } else {
+            name.to_string()
+        };
+
+        let (country_code, country) =
+            infer_channel_country(entry.country.as_deref(), None, base_url);
+
+        let mut categories = Vec::new();
+        if let Some(ref cat) = feed_category {
+            categories.push(cat.clone());
+        }
+        categories.push(source_tag.to_string());
+        if entry.is_geo_blocked {
+            categories.push("Geo-Blocked".to_string());
+        }
+        let group = categories.join("; ");
+
+        let tvg_id = entry
+            .nanoid
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 64
+                    && !security::contains_control_chars(id)
+            })
+            .map(str::to_string);
+
+        channels.push(FeedChannel {
+            number: Some((channels.len() + 1).to_string()),
+            name,
+            url,
+            group,
+            categories,
+            country_code,
+            country,
+            tvg_id,
+            user_agent: None,
+            referrer: None,
+            origin: None,
+        });
+    }
+
+    if channels.is_empty() {
+        None
+    } else {
+        Some(channels)
+    }
+}
+
+fn infer_famelack_category_from_url(url: &str) -> Option<String> {
+    let clean = url.split('?').next().unwrap_or(url);
+    let idx = clean.to_ascii_lowercase().find("/categories/")?;
+    let after = &clean[idx + "/categories/".len()..];
+    let stem = after.split('.').next()?.trim();
+    if stem.is_empty() || stem.eq_ignore_ascii_case("all") {
+        return None;
+    }
+    Some(capitalize_ascii(&stem.to_ascii_lowercase()))
 }
 
 /// Parses an IPTV / multi-channel `#EXTM3U` playlist.
@@ -942,5 +1187,113 @@ https://live.example.com/two.m3u8
             .as_deref()
             .is_some_and(|ua| !ua.contains('\r') && !ua.contains('\n')));
         assert_eq!(channels[1].url, "https://live.example.com/two.m3u8");
+    }
+
+    #[test]
+    fn rewrites_famelack_page_urls() {
+        let target = rewrite_famelack_page_url("https://famelack.com/tv/jp/5AwBtXUe7BPXia")
+            .expect("should rewrite Japan channel URL");
+        assert_eq!(
+            target.feed_url,
+            "https://raw.githubusercontent.com/famelack/famelack-data/main/tv/countries/jp.json"
+        );
+        assert_eq!(target.default_title, "Famelack Japan Live TV");
+        assert_eq!(target.initial_channel_id.as_deref(), Some("5AwBtXUe7BPXia"));
+
+        let cat = rewrite_famelack_page_url("https://www.famelack.com/tv/categories/news")
+            .expect("should rewrite category URL");
+        assert_eq!(
+            cat.feed_url,
+            "https://raw.githubusercontent.com/famelack/famelack-data/main/tv/categories/news.json"
+        );
+        assert_eq!(cat.initial_channel_id, None);
+
+        assert!(rewrite_famelack_page_url("https://famelack.com@evil.example/tv/jp").is_none());
+        assert!(rewrite_famelack_page_url("https://example.com/tv/jp").is_none());
+    }
+
+    #[test]
+    fn parses_famelack_json_channels_and_filters_unsafe_urls() {
+        let json = r#"[
+            {
+                "nanoid": "5AwBtXUe7BPXia",
+                "name": "TBS NEWS DIG",
+                "sources": {
+                    "youtube": ["https://www.youtube-nocookie.com/embed/Anr15FA9OCI"]
+                },
+                "languages": ["jpn"],
+                "country": "jp",
+                "isGeoBlocked": false
+            },
+            {
+                "nanoid": "VFHPY4Y8ToG3zS",
+                "name": "Shop Channel",
+                "sources": {
+                    "streams": ["https://stream3.shopch.jp/HLS/master.m3u8"],
+                    "youtube": ["https://www.youtube-nocookie.com/embed/Vq3jz0c7oMs"]
+                },
+                "country": "jp",
+                "isGeoBlocked": true
+            },
+            {
+                "nanoid": "bad0001",
+                "name": "Unsafe Channel",
+                "sources": {
+                    "streams": ["file:///etc/passwd", "edl://exploit"],
+                    "youtube": ["https://evil.example/embed/Anr15FA9OCI"]
+                },
+                "country": "jp",
+                "isGeoBlocked": false
+            }
+        ]"#;
+        let channels = parse_famelack_json_channels(
+            json,
+            Some("https://raw.githubusercontent.com/famelack/famelack-data/main/tv/countries/jp.json"),
+        )
+        .expect("should parse Famelack JSON");
+        assert_eq!(channels.len(), 2);
+
+        assert_eq!(channels[0].name, "TBS NEWS DIG");
+        assert_eq!(
+            channels[0].url,
+            "https://www.youtube.com/watch?v=Anr15FA9OCI"
+        );
+        assert_eq!(channels[0].tvg_id.as_deref(), Some("5AwBtXUe7BPXia"));
+        assert_eq!(channels[0].country_code.as_deref(), Some("JP"));
+        assert_eq!(channels[0].country, "Japan");
+        assert_eq!(channels[0].flag(), "🇯🇵");
+        assert_eq!(channels[0].categories, vec!["YouTube Live"]);
+
+        // Prefers direct HLS stream over YouTube when both are available
+        assert_eq!(channels[1].name, "Shop Channel");
+        assert_eq!(channels[1].url, "https://stream3.shopch.jp/HLS/master.m3u8");
+        assert_eq!(channels[1].categories, vec!["Direct HLS", "Geo-Blocked"]);
+    }
+
+    #[test]
+    #[ignore = "Requires live network access to GitHub raw and YouTube"]
+    fn live_famelack_japan_and_youtube_resolution() {
+        let target = rewrite_famelack_page_url("https://famelack.com/tv/jp/5AwBtXUe7BPXia")
+            .expect("rewrite Famelack URL");
+        let channels = probe_feed_channels("https://famelack.com/tv/jp/5AwBtXUe7BPXia", None, None)
+            .expect("probe Famelack JP")
+            .expect("should return channels");
+        assert!(!channels.is_empty());
+
+        let tbs = channels
+            .iter()
+            .find(|c| c.tvg_id.as_deref() == target.initial_channel_id.as_deref())
+            .expect("should find TBS NEWS DIG by nanoid");
+        println!("Found {} channels; matched: {} -> {}", channels.len(), tbs.name, tbs.url);
+
+        let resolved = youtube::resolve_youtube_stream(&tbs.url, None)
+            .expect("resolve TBS NEWS DIG live YouTube stream");
+        println!(
+            "Resolved {} ({:?}) -> {}...",
+            tbs.name,
+            resolved.quality_label,
+            &resolved.playback_url[..resolved.playback_url.len().min(90)]
+        );
+        assert!(resolved.playback_url.starts_with("https://"));
     }
 }

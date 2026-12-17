@@ -8,6 +8,7 @@ mod playlist;
 mod security;
 mod state;
 mod vpn;
+mod youtube;
 
 use eframe::egui;
 

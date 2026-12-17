@@ -11,16 +11,7 @@ permissions:
 
 jobs:
   package-macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    continue-on-error: ${{ matrix.arch == 'x86_64' }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_UPGRADE: "1"
@@ -78,7 +69,7 @@ jobs:
           rm -f "$RUNNER_TEMP/notary_key.p8" "$RUNNER_TEMP/dev_id.p12"
       - uses: actions/upload-artifact@v4
         with:
-          name: AeonFluxPlayer-macos-${{ matrix.arch }}
+          name: AeonFluxPlayer-macos-arm64
           path: dist/AeonFluxPlayer-macos-*.zip
 
   package-windows:

@@ -88,3 +88,7 @@ copy libs\windows\libmpv-2.dll target\release\
 - SubePlay does not host, proxy, or redistribute media streams. Users are responsible for the URLs and playlists they open.
 - ExpressVPN CLI integration is unofficial and unaffiliated with ExpressVPN.
 - Prebuilt portable packages bundle `libmpv` / FFmpeg libraries; check the licenses of the bundled third-party components if redistributing binaries.
+
+## License
+
+Licensed under the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`), compatible with bundled GPL `libmpv` / FFmpeg / `x264` / `x265` components.

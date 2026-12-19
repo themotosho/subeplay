@@ -21,6 +21,7 @@ A cross-platform, Apple-inspired frosted glass native video & IPTV player built 
 | `F` / Double-click | Toggle Fullscreen (`Esc` to exit) |
 | `[` / `]` / `Backspace` | Decrease / Increase / Reset playback speed |
 | `,` / `.` | Frame step backward / forward |
+| `Cmd/Ctrl + K` | Search across all Live TV feeds & public YouTube Live streams |
 | `Cmd/Ctrl + O` | Open local media file(s) |
 | `Cmd/Ctrl + N` | Open Network Stream dialog |
 | `C` | Toggle Channels browser sidebar |

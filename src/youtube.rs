@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Read;
 use std::time::Duration;
 
@@ -6,13 +7,19 @@ use serde_json::{json, Value};
 use crate::security;
 
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 pub const YOUTUBE_ANDROID_USER_AGENT: &str =
     "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
 const YOUTUBE_IOS_USER_AGENT: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const YOUTUBE_WEB_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const MAX_PLAYER_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SEARCH_JSON_BYTES: u64 = 6 * 1024 * 1024;
 const MAX_HLS_MANIFEST_BYTES: u64 = 512 * 1024;
+const MAX_SEARCH_WALK_DEPTH: usize = 32;
+const LIVE_ONLY_SEARCH_PARAMS: &str = "EgJAAQ%3D%3D";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedYouTubeStream {
@@ -20,6 +27,17 @@ pub struct ResolvedYouTubeStream {
     pub user_agent: String,
     pub title: Option<String>,
     pub quality_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YouTubeSearchResult {
+    pub video_id: String,
+    pub url: String,
+    pub title: String,
+    pub channel: String,
+    pub duration_label: String,
+    pub is_live: bool,
+    pub meta: String,
 }
 
 /// Strictly validates a standard 11-character YouTube video ID.
@@ -385,6 +403,220 @@ fn resolve_hls_url(raw: &str, base_url: &str) -> String {
     }
 }
 
+/// Searches public YouTube streams and videos via YouTube's InnerTube search endpoint
+/// (no API key or external `yt-dlp` binary required). Honors `proxy_url` (fail-closed if invalid).
+pub fn search_youtube(
+    query: &str,
+    live_only: bool,
+    proxy_url: Option<&str>,
+    max_results: usize,
+) -> Result<Vec<YouTubeSearchResult>, String> {
+    let cleaned_query: String = query
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .take(200)
+        .collect();
+    let cleaned_query = cleaned_query.trim();
+    if cleaned_query.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(12));
+    if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy = ureq::Proxy::new(p).map_err(|e| format!("Invalid VPN proxy: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    let agent = builder.build();
+
+    let mut payload = json!({
+        "query": cleaned_query,
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250319.01.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+    if live_only {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("params".to_string(), json!(LIVE_ONLY_SEARCH_PARAMS));
+        }
+    }
+
+    let body_str =
+        serde_json::to_string(&payload).map_err(|e| format!("YouTube search error: {e}"))?;
+    let resp = agent
+        .post(INNERTUBE_SEARCH_URL)
+        .set("Content-Type", "application/json")
+        .set("User-Agent", YOUTUBE_WEB_USER_AGENT)
+        .send_string(&body_str)
+        .map_err(|e| format!("YouTube search failed: {e}"))?;
+
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(MAX_SEARCH_JSON_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading YouTube search response: {e}"))?;
+
+    let doc: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid YouTube search response: {e}"))?;
+
+    Ok(parse_youtube_search_response(&doc, live_only, max_results))
+}
+
+/// Parses an InnerTube `/youtubei/v1/search` JSON response into validated `YouTubeSearchResult`s.
+pub fn parse_youtube_search_response(
+    doc: &Value,
+    live_only: bool,
+    max_results: usize,
+) -> Vec<YouTubeSearchResult> {
+    let mut results = Vec::new();
+    let mut seen_ids = HashSet::new();
+    if max_results == 0 {
+        return results;
+    }
+    collect_video_renderers(doc, live_only, max_results, 0, &mut seen_ids, &mut results);
+    results
+}
+
+fn collect_video_renderers(
+    val: &Value,
+    live_only: bool,
+    max_results: usize,
+    depth: usize,
+    seen_ids: &mut HashSet<String>,
+    out: &mut Vec<YouTubeSearchResult>,
+) {
+    if depth > MAX_SEARCH_WALK_DEPTH || out.len() >= max_results {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer") {
+                if let Some(item) = parse_video_renderer(vr) {
+                    if (!live_only || item.is_live) && seen_ids.insert(item.video_id.clone()) {
+                        out.push(item);
+                    }
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_video_renderers(child, live_only, max_results, depth + 1, seen_ids, out);
+                if out.len() >= max_results {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_video_renderers(child, live_only, max_results, depth + 1, seen_ids, out);
+                if out.len() >= max_results {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_video_renderer(vr: &Value) -> Option<YouTubeSearchResult> {
+    let video_id = vr.get("videoId").and_then(Value::as_str)?;
+    if !is_valid_video_id(video_id) {
+        return None;
+    }
+
+    let title = sanitize_text(&extract_yt_text(vr.get("title")?));
+    if title.is_empty() {
+        return None;
+    }
+
+    let channel = vr
+        .get("ownerText")
+        .or_else(|| vr.get("longBylineText"))
+        .or_else(|| vr.get("shortBylineText"))
+        .map(|v| sanitize_text(&extract_yt_text(v)))
+        .unwrap_or_default();
+
+    let length_text = vr
+        .get("lengthText")
+        .map(|v| sanitize_text(&extract_yt_text(v)))
+        .unwrap_or_default();
+
+    let has_live_badge = vr
+        .get("badges")
+        .and_then(Value::as_array)
+        .is_some_and(|badges| {
+            badges.iter().any(|b| {
+                b.pointer("/metadataBadgeRenderer/label")
+                    .and_then(Value::as_str)
+                    .is_some_and(|lbl| lbl.to_ascii_uppercase().contains("LIVE"))
+            })
+        });
+
+    let has_live_overlay = vr
+        .get("thumbnailOverlays")
+        .and_then(Value::as_array)
+        .is_some_and(|overlays| {
+            overlays.iter().any(|ov| {
+                ov.pointer("/thumbnailOverlayTimeStatusRenderer/style")
+                    .and_then(Value::as_str)
+                    .is_some_and(|st| st.eq_ignore_ascii_case("LIVE"))
+            })
+        });
+
+    let is_live = has_live_badge || has_live_overlay || length_text.is_empty();
+    let duration_label = if is_live {
+        "LIVE".to_string()
+    } else {
+        length_text
+    };
+
+    let meta = vr
+        .get("viewCountText")
+        .or_else(|| vr.get("shortViewCountText"))
+        .map(|v| sanitize_text(&extract_yt_text(v)))
+        .unwrap_or_default();
+
+    Some(YouTubeSearchResult {
+        video_id: video_id.to_string(),
+        url: canonical_watch_url(video_id),
+        title,
+        channel,
+        duration_label,
+        is_live,
+        meta,
+    })
+}
+
+fn extract_yt_text(val: &Value) -> String {
+    if let Some(simple) = val.get("simpleText").and_then(Value::as_str) {
+        return simple.to_string();
+    }
+    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
+        let mut buf = String::new();
+        for run in runs {
+            if let Some(t) = run.get("text").and_then(Value::as_str) {
+                buf.push_str(t);
+            }
+        }
+        return buf;
+    }
+    String::new()
+}
+
+fn sanitize_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +680,84 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/95/index.m3u8
             "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/96/index.m3u8"
         );
         assert_eq!(quality.as_deref(), Some("1080p"));
+    }
+
+    #[test]
+    fn parses_youtube_search_results_and_filters_invalid_ids() {
+        let doc = json!({
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "IimtbuqYIE8",
+                                                "title": { "runs": [{ "text": "LIVE: NHK WORLD-JAPAN" }] },
+                                                "ownerText": { "runs": [{ "text": "NHK WORLD" }] },
+                                                "badges": [{ "metadataBadgeRenderer": { "label": "LIVE" } }],
+                                                "viewCountText": { "runs": [{ "text": "120" }, { "text": " watching" }] }
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "IimtbuqYIE8",
+                                                "title": { "runs": [{ "text": "Duplicate Live Entry" }] },
+                                                "badges": [{ "metadataBadgeRenderer": { "label": "LIVE" } }]
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "bad-id",
+                                                "title": { "runs": [{ "text": "Invalid ID" }] }
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "Bv84rF2us58",
+                                                "title": { "runs": [{ "text": "Football\nHighlights" }] },
+                                                "ownerText": { "runs": [{ "text": "Sports Reel" }] },
+                                                "lengthText": { "simpleText": "13:18" },
+                                                "viewCountText": { "simpleText": "641,188 views" }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let all = parse_youtube_search_response(&doc, false, 10);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].video_id, "IimtbuqYIE8");
+        assert!(all[0].is_live);
+        assert_eq!(all[0].duration_label, "LIVE");
+        assert_eq!(all[0].meta, "120 watching");
+        assert_eq!(all[1].video_id, "Bv84rF2us58");
+        assert!(!all[1].is_live);
+        assert_eq!(all[1].title, "FootballHighlights");
+        assert_eq!(all[1].duration_label, "13:18");
+
+        let live_only = parse_youtube_search_response(&doc, true, 10);
+        assert_eq!(live_only.len(), 1);
+        assert_eq!(live_only[0].video_id, "IimtbuqYIE8");
+    }
+
+    #[test]
+    #[ignore = "Requires live network access to YouTube"]
+    fn live_youtube_search_returns_playable_live_streams() {
+        let results = search_youtube("japan news", true, None, 5)
+            .expect("YouTube live search should succeed");
+        assert!(!results.is_empty());
+        assert!(results.iter().all(|r| r.is_live && is_valid_video_id(&r.video_id)));
+        println!("Found {} live YouTube results:", results.len());
+        for r in &results {
+            println!("  [{}] {} — {} ({})", r.video_id, r.title, r.channel, r.meta);
+        }
     }
 }

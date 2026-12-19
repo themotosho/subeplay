@@ -29,7 +29,7 @@ use crate::vpn::{
     expressvpn, format_bytes, VpnBackend, VpnManager, VpnProfile, VpnRegion, VpnStateUpdate,
     VpnStatus, WireGuardConfig, EXPRESS_PROTOCOLS,
 };
-use crate::youtube::{self, ResolvedYouTubeStream};
+use crate::youtube::{self, ResolvedYouTubeStream, YouTubeSearchResult};
 
 // Apple-inspired Liquid Glass & macOS Dark Vibrancy palette
 const BG_CANVAS: Color32 = Color32::from_rgb(7, 8, 13);
@@ -71,6 +71,28 @@ struct OsdToast {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchSourceTab {
+    All,
+    Feeds,
+    YouTube,
+}
+
+struct YouTubeSearchResponse {
+    seq: u64,
+    query: String,
+    live_only: bool,
+    result: Result<Vec<YouTubeSearchResult>, String>,
+}
+
+struct FeedSearchHit {
+    playlist_idx: usize,
+    channel_idx: usize,
+    score: u32,
+    feed_title: String,
+    channel: FeedChannel,
+}
+
 struct FeedProbeResult {
     playlist_idx: usize,
     uri: String,
@@ -98,6 +120,7 @@ pub struct SubePlayApp {
     probe_tx: Sender<FeedProbeResult>,
     probe_rx: Receiver<FeedProbeResult>,
     probing_feeds: usize,
+    probing_feed_uris: HashSet<String>,
     pending_default_stream_idx: Option<usize>,
 
     // Async built-in YouTube Live HLS resolution
@@ -105,6 +128,21 @@ pub struct SubePlayApp {
     yt_rx: Receiver<YouTubeResolveResult>,
     playback_request_seq: u64,
     resolving_youtube: bool,
+
+    // Global Stream Search (cross-feed IPTV/Famelack + public YouTube search)
+    yt_search_tx: Sender<YouTubeSearchResponse>,
+    yt_search_rx: Receiver<YouTubeSearchResponse>,
+    yt_search_seq: u64,
+    show_search_modal: bool,
+    focus_search_input: bool,
+    search_query_input: String,
+    search_tab: SearchSourceTab,
+    search_yt_live_only: bool,
+    search_yt_loading: bool,
+    search_yt_results: Vec<YouTubeSearchResult>,
+    search_yt_error: Option<String>,
+    search_yt_last_query: String,
+    search_yt_last_live_only: bool,
 
     // Built-in VPN (ExpressVPN Country/State/City + WireGuard userspace / SOCKS5 / HTTP proxy)
     vpn: VpnManager,
@@ -162,6 +200,7 @@ impl SubePlayApp {
         let renderer = Arc::new(Mutex::new(GlVideoRenderer::new(player.raw_handle())));
         let (probe_tx, probe_rx) = mpsc::channel();
         let (yt_tx, yt_rx) = mpsc::channel();
+        let (yt_search_tx, yt_search_rx) = mpsc::channel();
 
         let vpn = VpnManager::new();
         let default_modal_tab = if vpn.has_expressvpn() {
@@ -186,11 +225,25 @@ impl SubePlayApp {
             probe_tx,
             probe_rx,
             probing_feeds: 0,
+            probing_feed_uris: HashSet::new(),
             pending_default_stream_idx: None,
             yt_tx,
             yt_rx,
             playback_request_seq: 0,
             resolving_youtube: false,
+            yt_search_tx,
+            yt_search_rx,
+            yt_search_seq: 0,
+            show_search_modal: false,
+            focus_search_input: false,
+            search_query_input: String::new(),
+            search_tab: SearchSourceTab::All,
+            search_yt_live_only: true,
+            search_yt_loading: false,
+            search_yt_results: Vec::new(),
+            search_yt_error: None,
+            search_yt_last_query: String::new(),
+            search_yt_last_live_only: true,
             vpn,
             dash_bridge: None,
             show_vpn_modal: false,
@@ -943,6 +996,13 @@ impl SubePlayApp {
         }
 
         if !has_channels && looks_like_playlist_feed(&uri) {
+            if self.probing_feed_uris.contains(&uri) {
+                if play_now {
+                    self.playlist.current = Some(idx);
+                    self.show_osd(format!("Still loading feed: {title}"));
+                }
+                return;
+            }
             let ua = if self.saved.network.user_agent.trim().is_empty() {
                 None
             } else {
@@ -952,6 +1012,7 @@ impl SubePlayApp {
             let tx = self.probe_tx.clone();
             let egui_ctx = ctx.clone();
             self.probing_feeds += 1;
+            self.probing_feed_uris.insert(uri.clone());
             if play_now {
                 self.playlist.current = Some(idx);
                 self.show_osd(format!("Checking feed channels: {title}"));
@@ -998,6 +1059,7 @@ impl SubePlayApp {
     fn poll_feed_probes(&mut self) {
         while let Ok(res) = self.probe_rx.try_recv() {
             self.probing_feeds = self.probing_feeds.saturating_sub(1);
+            self.probing_feed_uris.remove(&res.uri);
             let Some(item) = self.playlist.items.get_mut(res.playlist_idx) else {
                 continue;
             };
@@ -1007,6 +1069,7 @@ impl SubePlayApp {
             }
             if let Some(channels) = res.channels {
                 let count = channels.len();
+                let feed_title = item.title.clone();
                 let matched_idx = res.initial_channel_id.as_deref().and_then(|target_id| {
                     channels
                         .iter()
@@ -1016,17 +1079,105 @@ impl SubePlayApp {
                 if let Some(ch_idx) = matched_idx {
                     item.active_channel = Some(ch_idx);
                 }
-                self.channel_country_filter = None;
-                self.channel_group_filter = None;
-                self.channel_search.clear();
-                self.show_channels = true;
-                self.show_osd(format!("Loaded feed with {count} channels"));
                 if res.play_now {
+                    self.channel_country_filter = None;
+                    self.channel_group_filter = None;
+                    self.channel_search.clear();
+                    self.show_channels = true;
+                    self.show_osd(format!("Loaded feed with {count} channels"));
                     self.play_playlist_index(res.playlist_idx);
+                } else {
+                    self.show_osd(format!("Indexed {count} channels from {feed_title}"));
                 }
             } else if res.play_now {
                 // Not an IPTV M3U list (e.g. HLS manifest): hand directly to libmpv.
                 self.play_playlist_index(res.playlist_idx);
+            }
+        }
+    }
+
+    fn load_all_unloaded_feeds(&mut self, ctx: &egui::Context) {
+        if self.vpn_blocks_network() {
+            self.show_osd("VPN Kill Switch active — connect VPN first");
+            self.show_vpn_modal = true;
+            return;
+        }
+        let unloaded: Vec<usize> = self
+            .playlist
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| {
+                it.channels.is_empty()
+                    && looks_like_playlist_feed(&it.uri)
+                    && !self.probing_feed_uris.contains(&it.uri)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let count = unloaded.len();
+        for idx in unloaded {
+            self.start_or_probe_item(ctx, idx, false);
+        }
+        if count > 0 {
+            self.show_osd(format!("Indexing {count} feed(s) in background…"));
+        }
+    }
+
+    fn trigger_youtube_search(&mut self, ctx: &egui::Context) {
+        let query = self.search_query_input.trim().to_string();
+        if query.is_empty() {
+            self.search_yt_results.clear();
+            self.search_yt_error = None;
+            self.search_yt_loading = false;
+            return;
+        }
+        if self.vpn_blocks_network() {
+            self.search_yt_error = Some("VPN Kill Switch active — connect VPN first".to_string());
+            self.search_yt_loading = false;
+            self.show_vpn_modal = true;
+            return;
+        }
+        self.yt_search_seq = self.yt_search_seq.wrapping_add(1);
+        let seq = self.yt_search_seq;
+        let live_only = self.search_yt_live_only;
+        let proxy = self.vpn.active_proxy_url().map(str::to_string);
+        let tx = self.yt_search_tx.clone();
+        let egui_ctx = ctx.clone();
+
+        self.search_yt_loading = true;
+        self.search_yt_error = None;
+        self.search_yt_last_query = query.clone();
+        self.search_yt_last_live_only = live_only;
+
+        std::thread::spawn(move || {
+            let result = youtube::search_youtube(&query, live_only, proxy.as_deref(), 20);
+            let _ = tx.send(YouTubeSearchResponse {
+                seq,
+                query,
+                live_only,
+                result,
+            });
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn poll_youtube_searches(&mut self) {
+        while let Ok(resp) = self.yt_search_rx.try_recv() {
+            if resp.seq != self.yt_search_seq {
+                continue;
+            }
+            self.search_yt_loading = false;
+            self.search_yt_last_query = resp.query;
+            self.search_yt_last_live_only = resp.live_only;
+            match resp.result {
+                Ok(items) => {
+                    self.search_yt_results = items;
+                    self.search_yt_error = None;
+                }
+                Err(err) => {
+                    self.search_yt_results.clear();
+                    self.search_yt_error = Some(err);
+                }
             }
         }
     }
@@ -1314,12 +1465,24 @@ impl SubePlayApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.show_stream_modal || self.show_vpn_modal || self.show_vpn_quick_picker {
+        if self.show_stream_modal
+            || self.show_search_modal
+            || self.show_vpn_modal
+            || self.show_vpn_quick_picker
+        {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.show_stream_modal = false;
+                self.show_search_modal = false;
                 self.show_vpn_modal = false;
                 self.show_vpn_quick_picker = false;
             }
+            return;
+        }
+
+        let cmd_k = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
+        if cmd_k {
+            self.show_search_modal = true;
+            self.focus_search_input = true;
             return;
         }
 
@@ -1475,6 +1638,14 @@ impl SubePlayApp {
                         .clicked()
                     {
                         self.open_file_dialog(ctx);
+                    }
+
+                    if styled_button(ui, "🔍 Search", false)
+                        .on_hover_text("Search across all Live TV feeds & YouTube Live (Cmd/Ctrl+K)")
+                        .clicked()
+                    {
+                        self.show_search_modal = true;
+                        self.focus_search_input = true;
                     }
 
                     if styled_button(ui, "🌐 Stream", true)
@@ -3642,7 +3813,7 @@ impl SubePlayApp {
                             );
                             ui.label(
                                 RichText::new(
-                                    "Press C for Channels  •  V for VPN & Locations  •  Drag & drop files anywhere",
+                                    "Press ⌘K / Ctrl+K to Search  •  C for Channels  •  V for VPN & Locations  •  Drag & drop files anywhere",
                                 )
                                 .size(11.5)
                                 .color(TEXT_MUTED),
@@ -3695,6 +3866,412 @@ impl SubePlayApp {
         }
         if let Some((url, name)) = quick_sample {
             self.open_stream_url(ctx, url.to_string(), Some(name.to_string()), true);
+        }
+    }
+
+    fn show_search_modal_window(&mut self, ctx: &egui::Context) {
+        if !self.show_search_modal {
+            return;
+        }
+
+        let mut open = self.show_search_modal;
+        let mut trigger_yt = false;
+        let mut load_all_feeds = false;
+        let mut play_feed_hit: Option<(usize, usize)> = None;
+        let mut play_yt_hit: Option<(String, String)> = None;
+
+        let total_indexed_channels: usize = self.playlist.items.iter().map(|i| i.channels.len()).sum();
+        let unloaded_feeds_count = self
+            .playlist
+            .items
+            .iter()
+            .filter(|i| i.channels.is_empty() && looks_like_playlist_feed(&i.uri))
+            .count();
+
+        egui::Window::new("🔍 Search Live TV & Streams")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(680.0)
+            .default_height(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(glass_modal_frame())
+            .show(ctx, |ui| {
+                // 1. Search bar row
+                let mut enter_pressed = false;
+                ui.horizontal(|ui| {
+                    let btn_w = 132.0;
+                    let edit = ui.add_sized(
+                        Vec2::new((ui.available_width() - btn_w - 8.0).max(180.0), 30.0),
+                        egui::TextEdit::singleline(&mut self.search_query_input)
+                            .hint_text("Search channels, football, news, anime, movies…")
+                            .font(FontId::proportional(13.5)),
+                    );
+                    if self.focus_search_input {
+                        edit.request_focus();
+                        self.focus_search_input = false;
+                    }
+                    enter_pressed = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
+                    let can_search = !self.search_query_input.trim().is_empty() && !self.search_yt_loading;
+                    let btn_label = if self.search_yt_loading {
+                        "Searching…"
+                    } else {
+                        "Search YouTube"
+                    };
+                    if ui
+                        .add_enabled(
+                            can_search,
+                            egui::Button::new(
+                                RichText::new(btn_label).strong().color(Color32::WHITE),
+                            )
+                            .fill(ACCENT)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(btn_w, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        trigger_yt = true;
+                    }
+                });
+                if enter_pressed && !self.search_query_input.trim().is_empty() {
+                    trigger_yt = true;
+                }
+
+                ui.add_space(8.0);
+
+                // 2. Source tabs + Live Only toggle + index status
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    if styled_button(ui, "All", self.search_tab == SearchSourceTab::All).clicked() {
+                        self.search_tab = SearchSourceTab::All;
+                    }
+                    if styled_button(
+                        ui,
+                        "📺 Live TV Feeds",
+                        self.search_tab == SearchSourceTab::Feeds,
+                    )
+                    .clicked()
+                    {
+                        self.search_tab = SearchSourceTab::Feeds;
+                    }
+                    if styled_button(
+                        ui,
+                        "▶ YouTube",
+                        self.search_tab == SearchSourceTab::YouTube,
+                    )
+                    .clicked()
+                    {
+                        self.search_tab = SearchSourceTab::YouTube;
+                    }
+
+                    ui.separator();
+
+                    let live_label = if self.search_yt_live_only {
+                        "● Live Only"
+                    } else {
+                        "All Videos"
+                    };
+                    if styled_button(ui, live_label, self.search_yt_live_only)
+                        .on_hover_text(
+                            "Live Only plays natively via HLS without yt-dlp. Non-live YouTube VODs may be blocked by YouTube.",
+                        )
+                        .clicked()
+                    {
+                        self.search_yt_live_only = !self.search_yt_live_only;
+                        if !self.search_query_input.trim().is_empty() {
+                            trigger_yt = true;
+                        }
+                    }
+
+                    if unloaded_feeds_count > 0 {
+                        let lbl = if self.probing_feeds > 0 {
+                            format!("Indexing ({} left)…", self.probing_feeds)
+                        } else {
+                            format!("Load {unloaded_feeds_count} unloaded feed(s)")
+                        };
+                        if ui
+                            .add_enabled(self.probing_feeds == 0, egui::Button::new(lbl))
+                            .on_hover_text(
+                                "Fetch all built-in & playlist feeds (Famelack Global, Global Live TV, etc.) so search covers every channel.",
+                            )
+                            .clicked()
+                        {
+                            load_all_feeds = true;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{total_indexed_channels} channel(s) indexed across loaded feeds  •  Press Enter to also search public YouTube streams  •  Esc to close",
+                    ))
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.separator();
+
+                let query = self.search_query_input.trim().to_string();
+                let show_feeds = matches!(self.search_tab, SearchSourceTab::All | SearchSourceTab::Feeds);
+                let show_yt = matches!(self.search_tab, SearchSourceTab::All | SearchSourceTab::YouTube);
+
+                let feed_hits = if show_feeds && !query.is_empty() {
+                    search_loaded_feeds(&self.playlist.items, &query, 60)
+                } else {
+                    Vec::new()
+                };
+
+                egui::ScrollArea::vertical()
+                    .id_salt("global_search_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if query.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("Try searching for:")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for chip in [
+                                    "football",
+                                    "soccer",
+                                    "news",
+                                    "japan",
+                                    "sports",
+                                    "movies",
+                                    "anime",
+                                    "weather",
+                                    "music",
+                                    "TBS",
+                                ] {
+                                    if ui.button(chip).clicked() {
+                                        self.search_query_input = chip.to_string();
+                                        trigger_yt = true;
+                                    }
+                                }
+                            });
+                            return;
+                        }
+
+                        // Section 1: Cross-Feed Live TV Channels
+                        if show_feeds {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "📺 Live TV Feed Matches ({})",
+                                        feed_hits.len()
+                                    ))
+                                    .strong()
+                                    .size(12.5)
+                                    .color(FEED_CYAN),
+                                );
+                            });
+                            ui.add_space(4.0);
+
+                            if feed_hits.is_empty() {
+                                let hint = if unloaded_feeds_count > 0 {
+                                    "No matches in currently loaded feeds — try clicking \"Load unloaded feed(s)\" above."
+                                } else {
+                                    "No matching channels found across your loaded feeds."
+                                };
+                                ui.label(RichText::new(hint).size(11.5).color(TEXT_MUTED));
+                            } else {
+                                for hit in &feed_hits {
+                                    let is_working =
+                                        self.working_channels.contains(&hit.channel.url);
+                                    let failed =
+                                        self.saved.failed_channels.contains_key(&hit.channel.url);
+                                    Frame::new()
+                                        .fill(if failed { VPN_RED_BG } else { BG_ELEVATED })
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(hit.channel.flag()).size(14.0),
+                                                );
+                                                ui.vertical(|ui| {
+                                                    let title_color = if is_working {
+                                                        VPN_GREEN
+                                                    } else {
+                                                        TEXT_PRIMARY
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(&hit.channel.name)
+                                                            .strong()
+                                                            .size(12.5)
+                                                            .color(title_color),
+                                                    );
+                                                    let sub = format!(
+                                                        "{}  •  {}  •  {}",
+                                                        hit.feed_title,
+                                                        hit.channel.effective_country(),
+                                                        hit.channel.group,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(sub)
+                                                            .size(10.5)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if styled_button(ui, "▶ Play", false)
+                                                            .clicked()
+                                                        {
+                                                            play_feed_hit = Some((
+                                                                hit.playlist_idx,
+                                                                hit.channel_idx,
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            }
+                            ui.add_space(10.0);
+                        }
+
+                        // Section 2: Public YouTube Live & Stream Search
+                        if show_yt {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "▶ YouTube {} ({})",
+                                        if self.search_yt_live_only {
+                                            "Live"
+                                        } else {
+                                            "Videos"
+                                        },
+                                        self.search_yt_results.len()
+                                    ))
+                                    .strong()
+                                    .size(12.5)
+                                    .color(LIVE_RED),
+                                );
+                                if self.search_yt_loading {
+                                    ui.spinner();
+                                }
+                            });
+                            ui.add_space(4.0);
+
+                            if let Some(ref err) = self.search_yt_error {
+                                ui.label(RichText::new(err).size(11.5).color(LIVE_RED));
+                            } else if !self.search_yt_loading
+                                && self.search_yt_results.is_empty()
+                            {
+                                let stale = self.search_yt_last_query != query
+                                    || self.search_yt_last_live_only != self.search_yt_live_only;
+                                let hint = if stale {
+                                    "Press Enter or click \"Search YouTube\" to search public YouTube streams."
+                                } else {
+                                    "No YouTube results found for this query."
+                                };
+                                ui.label(RichText::new(hint).size(11.5).color(TEXT_MUTED));
+                            } else {
+                                for yt in &self.search_yt_results {
+                                    Frame::new()
+                                        .fill(BG_ELEVATED)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let badge_color = if yt.is_live {
+                                                    LIVE_RED
+                                                } else {
+                                                    TEXT_MUTED
+                                                };
+                                                Frame::new()
+                                                    .fill(if yt.is_live {
+                                                        Color32::from_rgba_unmultiplied(255, 69, 58, 38)
+                                                    } else {
+                                                        BG_HOVER
+                                                    })
+                                                    .stroke(Stroke::new(1.0_f32, badge_color))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .inner_margin(Margin::symmetric(5, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(&yt.duration_label)
+                                                                .monospace()
+                                                                .strong()
+                                                                .size(10.0)
+                                                                .color(if yt.is_live {
+                                                                    Color32::WHITE
+                                                                } else {
+                                                                    TEXT_PRIMARY
+                                                                }),
+                                                        );
+                                                    });
+
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&yt.title)
+                                                            .strong()
+                                                            .size(12.5)
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    let mut parts = Vec::new();
+                                                    if !yt.channel.is_empty() {
+                                                        parts.push(yt.channel.as_str());
+                                                    }
+                                                    if !yt.meta.is_empty() {
+                                                        parts.push(yt.meta.as_str());
+                                                    }
+                                                    if !parts.is_empty() {
+                                                        ui.label(
+                                                            RichText::new(parts.join("  •  "))
+                                                                .size(10.5)
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                    }
+                                                });
+
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if styled_button(ui, "▶ Play", false)
+                                                            .clicked()
+                                                        {
+                                                            play_yt_hit = Some((
+                                                                yt.url.clone(),
+                                                                yt.title.clone(),
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        }
+                    });
+            });
+
+        self.show_search_modal = open;
+
+        if load_all_feeds {
+            self.load_all_unloaded_feeds(ctx);
+        }
+        if trigger_yt {
+            self.trigger_youtube_search(ctx);
+        }
+        if let Some((pl_idx, ch_idx)) = play_feed_hit {
+            self.show_search_modal = false;
+            self.select_feed_channel(pl_idx, ch_idx);
+        } else if let Some((url, title)) = play_yt_hit {
+            self.show_search_modal = false;
+            self.open_stream_url(ctx, url, Some(title), true);
         }
     }
 
@@ -5199,6 +5776,9 @@ impl eframe::App for SubePlayApp {
         // Handle completed background YouTube Live HLS resolutions.
         self.poll_youtube_resolutions();
 
+        // Handle completed background YouTube search queries.
+        self.poll_youtube_searches();
+
         // Poll built-in VPN & ExpressVPN connection / IP check events.
         for vpn_update in self.vpn.poll(ctx) {
             match vpn_update {
@@ -5315,6 +5895,7 @@ impl eframe::App for SubePlayApp {
 
         let show_chrome = !self.fullscreen
             || self.show_stream_modal
+            || self.show_search_modal
             || self.show_vpn_modal
             || self.show_vpn_quick_picker
             || self.last_pointer_move.elapsed() < Duration::from_secs(3);
@@ -5327,6 +5908,7 @@ impl eframe::App for SubePlayApp {
         }
 
         self.show_video_area(ctx);
+        self.show_search_modal_window(ctx);
         self.show_stream_modal_window(ctx);
         self.show_vpn_modal_window(ctx);
         self.show_vpn_quick_picker_popover(ctx);
@@ -5345,6 +5927,7 @@ impl eframe::App for SubePlayApp {
             || self.player.state.buffering
             || self.probing_feeds > 0
             || self.resolving_youtube
+            || self.search_yt_loading
             || has_osd
             || vpn_busy
         {
@@ -5588,5 +6171,138 @@ fn format_time(seconds: f64) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m:02}:{s:02}")
+    }
+}
+
+/// Returns related search terms for common live TV / sports / genre keywords so queries like
+/// "football" or "movies" also surface matching channels across IPTV and Famelack feeds.
+fn expand_search_aliases(token: &str) -> &'static [&'static str] {
+    match token {
+        "football" => &["football", "nfl", "soccer", "futbol", "espn", "sports"],
+        "nfl" => &["nfl", "football", "sports"],
+        "soccer" => &["soccer", "futbol", "football", "fifa", "sports"],
+        "basketball" => &["basketball", "nba", "sports"],
+        "baseball" => &["baseball", "mlb", "sports"],
+        "hockey" => &["hockey", "nhl", "sports"],
+        "news" => &["news", "noticias", "24h", "cnn", "bbc", "nhk", "tbs", "ann"],
+        "movie" | "movies" => &["movie", "movies", "cinema", "film", "classic"],
+        "anime" => &["anime", "animation", "anileap", "kids"],
+        "music" => &["music", "mtv", "radio", "jazz", "lofi"],
+        _ => &[],
+    }
+}
+
+/// Searches across all loaded playlist feeds, ranking exact/name matches first and deduplicating
+/// identical channel stream URLs while preserving their source feed label.
+fn search_loaded_feeds(items: &[MediaItem], raw_query: &str, max_results: usize) -> Vec<FeedSearchHit> {
+    let q_lower = raw_query.trim().to_ascii_lowercase();
+    if q_lower.is_empty() || max_results == 0 {
+        return Vec::new();
+    }
+    let tokens: Vec<&str> = q_lower.split_whitespace().collect();
+    let mut hits = Vec::new();
+    let mut seen_urls = HashSet::new();
+
+    for (pl_idx, item) in items.iter().enumerate() {
+        for (ch_idx, ch) in item.channels.iter().enumerate() {
+            let name_low = ch.name.to_ascii_lowercase();
+            let country_low = ch.effective_country().to_ascii_lowercase();
+            let group_low = ch.group.to_ascii_lowercase();
+
+            let mut score: u32 = 0;
+            if name_low == q_lower {
+                score = 100;
+            } else if name_low.contains(&q_lower) {
+                score = 80;
+            } else {
+                let mut all_matched = true;
+                let mut token_score: u32 = 0;
+                for tok in &tokens {
+                    if name_low.contains(tok) {
+                        token_score += 30;
+                    } else if country_low.contains(tok) || group_low.contains(tok) {
+                        token_score += 18;
+                    } else {
+                        let aliases = expand_search_aliases(tok);
+                        if aliases.iter().any(|a| {
+                            name_low.contains(a) || group_low.contains(a)
+                        }) {
+                            token_score += 12;
+                        } else {
+                            all_matched = false;
+                            break;
+                        }
+                    }
+                }
+                if all_matched {
+                    score = token_score;
+                }
+            }
+
+            if score > 0 && seen_urls.insert(ch.url.clone()) {
+                hits.push(FeedSearchHit {
+                    playlist_idx: pl_idx,
+                    channel_idx: ch_idx,
+                    score,
+                    feed_title: item.title.clone(),
+                    channel: ch.clone(),
+                });
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.channel.name.cmp(&b.channel.name)));
+    hits.truncate(max_results);
+    hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ch(name: &str, url: &str, group: &str, country: &str) -> FeedChannel {
+        FeedChannel {
+            number: None,
+            name: name.to_string(),
+            url: url.to_string(),
+            group: group.to_string(),
+            categories: vec![group.to_string()],
+            country_code: None,
+            country: country.to_string(),
+            tvg_id: None,
+            user_agent: None,
+            referrer: None,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn searches_across_multiple_feeds_with_aliases_and_deduplication() {
+        let mut feed1 = MediaItem::from_uri("https://example.com/f1.m3u", Some("Japan Feed".into()));
+        feed1.set_channels(vec![
+            mk_ch("TBS NEWS DIG", "https://example.com/tbs", "News", "Japan"),
+            mk_ch("NHK World", "https://example.com/nhk", "News", "Japan"),
+        ]);
+
+        let mut feed2 = MediaItem::from_uri("https://example.com/f2.json", Some("Global Feed".into()));
+        feed2.set_channels(vec![
+            // Duplicate URL of TBS NEWS DIG should be deduped.
+            mk_ch("TBS NEWS DIG", "https://example.com/tbs", "YouTube Live", "Japan"),
+            mk_ch("NFL Network", "https://example.com/nfl", "Sports", "United States"),
+            mk_ch("Football Daily", "https://example.com/fb", "Sports", "United Kingdom"),
+        ]);
+
+        let items = vec![feed1, feed2];
+
+        // Alias search: "football" matches both direct "Football Daily" (ranked higher) and "NFL Network"
+        let fb = search_loaded_feeds(&items, "football", 10);
+        assert_eq!(fb.len(), 2);
+        assert_eq!(fb[0].channel.name, "Football Daily");
+        assert_eq!(fb[1].channel.name, "NFL Network");
+
+        // Cross-feed deduplication
+        let tbs = search_loaded_feeds(&items, "TBS", 10);
+        assert_eq!(tbs.len(), 1);
+        assert_eq!(tbs[0].feed_title, "Japan Feed");
     }
 }

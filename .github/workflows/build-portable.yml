@@ -1,4 +1,4 @@
-name: Build Portable AeonFlux Player (macOS, Windows, Linux)
+name: Build Portable SubePlay (macOS, Windows, Linux)
 
 on:
   workflow_dispatch:
@@ -39,7 +39,7 @@ jobs:
             echo "No Apple Developer ID secrets configured; using ad-hoc inside-out signing."
             exit 0
           fi
-          KEYCHAIN_PATH="$RUNNER_TEMP/aeonflux-build.keychain-db"
+          KEYCHAIN_PATH="$RUNNER_TEMP/subeplay-build.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
@@ -65,12 +65,12 @@ jobs:
       - name: Clean up temporary Apple signing credentials
         if: always()
         run: |
-          security delete-keychain "$RUNNER_TEMP/aeonflux-build.keychain-db" 2>/dev/null || true
+          security delete-keychain "$RUNNER_TEMP/subeplay-build.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/notary_key.p8" "$RUNNER_TEMP/dev_id.p12"
       - uses: actions/upload-artifact@v4
         with:
-          name: AeonFluxPlayer-macos-arm64
-          path: dist/AeonFluxPlayer-macos-*.zip
+          name: SubePlay-macos-arm64
+          path: dist/SubePlay-macos-*.zip
 
   package-windows:
     runs-on: windows-latest
@@ -111,8 +111,8 @@ jobs:
           .\scripts\package-windows.ps1 -MpvLibDir "$PWD\libs\windows"
       - uses: actions/upload-artifact@v4
         with:
-          name: AeonFluxPlayer-windows-x64
-          path: dist/AeonFluxPlayer-windows-x64.zip
+          name: SubePlay-windows-x64
+          path: dist/SubePlay-windows-x64.zip
 
   package-linux:
     runs-on: ubuntu-latest
@@ -133,8 +133,8 @@ jobs:
         run: bash scripts/package-linux.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: AeonFluxPlayer-linux-x86_64
-          path: dist/AeonFluxPlayer-linux-*.tar.gz
+          name: SubePlay-linux-x86_64
+          path: dist/SubePlay-linux-*.tar.gz
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -156,6 +156,6 @@ jobs:
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
-              --title "AeonFlux Player ${TAG} (Portable)" \
+              --title "SubePlay ${TAG} (Portable)" \
               --generate-notes
           fi

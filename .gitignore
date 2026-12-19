@@ -2,6 +2,6 @@
 /dist/
 /libs/
 /portable_data/
-aeonflux-state.json
+subeplay-state.json
 .DS_Store
 *.swp

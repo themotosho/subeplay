@@ -1,8 +1,8 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds a 100% portable Windows x64 folder & .zip for AeonFlux Player
-    containing aeonflux-player.exe, libmpv-2.dll, and portable_data/.
+    Builds a 100% portable Windows x64 folder & .zip for SubePlay
+    containing subeplay.exe, libmpv-2.dll, and portable_data/.
 #>
 param(
     [string]$MpvLibDir = ""
@@ -10,8 +10,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$OutDir = Join-Path $RootDir "dist\AeonFluxPlayer-windows-x64"
-$ZipPath = Join-Path $RootDir "dist\AeonFluxPlayer-windows-x64.zip"
+$OutDir = Join-Path $RootDir "dist\SubePlay-windows-x64"
+$ZipPath = Join-Path $RootDir "dist\SubePlay-windows-x64.zip"
 
 if ([string]::IsNullOrWhiteSpace($MpvLibDir)) {
     if ($env:MPV_LIB_DIR) {
@@ -38,7 +38,7 @@ if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "portable_data") | Out-Null
 
-Copy-Item (Join-Path $RootDir "target\release\aeonflux-player.exe") -Destination $OutDir
+Copy-Item (Join-Path $RootDir "target\release\subeplay.exe") -Destination $OutDir
 Copy-Item $DllPath -Destination $OutDir
 
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

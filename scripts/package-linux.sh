@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="$(uname -m)"
-OUT_DIR="$ROOT_DIR/dist/AeonFluxPlayer-linux-${ARCH}"
-TAR_PATH="$ROOT_DIR/dist/AeonFluxPlayer-linux-${ARCH}.tar.gz"
+OUT_DIR="$ROOT_DIR/dist/SubePlay-linux-${ARCH}"
+TAR_PATH="$ROOT_DIR/dist/SubePlay-linux-${ARCH}.tar.gz"
 
 echo "==> Building release binary (Linux $ARCH)..."
 cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml"
@@ -12,11 +12,11 @@ cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml"
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/lib" "$OUT_DIR/portable_data"
 
-cp "$ROOT_DIR/target/release/aeonflux-player" "$OUT_DIR/aeonflux-player"
-chmod +x "$OUT_DIR/aeonflux-player"
+cp "$ROOT_DIR/target/release/subeplay" "$OUT_DIR/subeplay"
+chmod +x "$OUT_DIR/subeplay"
 
 echo "==> Bundling libmpv and non-core shared libraries into lib/..."
-python3 - "$OUT_DIR/aeonflux-player" "$OUT_DIR/lib" <<'PY'
+python3 - "$OUT_DIR/subeplay" "$OUT_DIR/lib" <<'PY'
 import os, re, shutil, subprocess, sys
 
 exe_path = sys.argv[1]
@@ -64,7 +64,7 @@ cat > "$OUT_DIR/run-portable.sh" <<'SH'
 #!/usr/bin/env bash
 DIR="$(cd "$(dirname "$0")" && pwd)"
 export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$DIR/aeonflux-player" --portable "$@"
+exec "$DIR/subeplay" --portable "$@"
 SH
 chmod +x "$OUT_DIR/run-portable.sh"
 

@@ -149,7 +149,7 @@ impl DashToHlsBridge {
 
         let token_bg = token.clone();
         let handle = thread::Builder::new()
-            .name("aeonflux-dash-bridge".to_string())
+            .name("subeplay-dash-bridge".to_string())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -169,7 +169,7 @@ impl DashToHlsBridge {
                             let token_c = token_bg.clone();
                             let cache_c = Arc::clone(&cache);
                             let spawn_res = thread::Builder::new()
-                                .name("aeonflux-dash-req".to_string())
+                                .name("subeplay-dash-req".to_string())
                                 .spawn(move || {
                                     let _guard = guard;
                                     handle_http_client(

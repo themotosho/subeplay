@@ -1,8 +1,8 @@
 [package]
-name = "aeonflux-player"
-version = "0.1.3"
+name = "subeplay"
+version = "0.2.0"
 edition = "2021"
-description = "AeonFlux Player — Native cross-platform video & IPTV player built in Rust with libmpv and egui"
+description = "SubePlay — Native cross-platform video & IPTV player built in Rust with libmpv and egui"
 
 [dependencies]
 eframe = "0.31"

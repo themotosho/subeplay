@@ -59,7 +59,7 @@ impl GlVideoRenderer {
             height: 0,
             max_texture_size: 4096,
             init_error: None,
-            debug_gl: std::env::var_os("AEONFLUX_DEBUG_GL").is_some()
+            debug_gl: std::env::var_os("SUBEPLAY_DEBUG_GL").is_some()
                 || std::env::var_os("FLUX_DEBUG_GL").is_some(),
         }
     }
@@ -239,7 +239,7 @@ impl GlVideoRenderer {
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
             if status != glow::FRAMEBUFFER_COMPLETE {
                 if self.debug_gl {
-                    eprintln!("[AeonFlux GL] Incomplete FBO ({w}x{h}): status=0x{status:x}");
+                    eprintln!("[SubePlay GL] Incomplete FBO ({w}x{h}): status=0x{status:x}");
                 }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 gl.delete_framebuffer(fbo);
@@ -368,7 +368,7 @@ impl GlVideoRenderer {
                 if rc >= 0 {
                     self.has_rendered_frame = true;
                 } else if self.debug_gl {
-                    eprintln!("[AeonFlux mpv] render failed: {}", ffi::error_string(rc));
+                    eprintln!("[SubePlay mpv] render failed: {}", ffi::error_string(rc));
                 }
 
                 unsafe {
@@ -424,7 +424,7 @@ impl GlVideoRenderer {
             if self.debug_gl {
                 let err = gl.get_error();
                 if err != glow::NO_ERROR {
-                    eprintln!("[AeonFlux GL] error after video blit: 0x{err:x}");
+                    eprintln!("[SubePlay GL] error after video blit: 0x{err:x}");
                 }
             }
 

@@ -4,10 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="$(uname -m)"
 OUT_ROOT="$ROOT_DIR/dist/macos"
-APP_NAME="AeonFlux Player.app"
+APP_NAME="SubePlay.app"
 APP_DIR="$OUT_ROOT/$APP_NAME"
-BIN_NAME="aeonflux-player"
-ZIP_PATH="$ROOT_DIR/dist/AeonFluxPlayer-macos-${ARCH}.zip"
+BIN_NAME="subeplay"
+ZIP_PATH="$ROOT_DIR/dist/SubePlay-macos-${ARCH}.zip"
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
@@ -23,8 +23,8 @@ mkdir -p "$APP_DIR/Contents/MacOS" \
 cp "$ROOT_DIR/target/release/$BIN_NAME" "$APP_DIR/Contents/MacOS/$BIN_NAME"
 chmod +x "$APP_DIR/Contents/MacOS/$BIN_NAME"
 
-echo "==> Generating AeonFlux.icns app icon..."
-python3 - "$APP_DIR/Contents/Resources/AeonFlux.icns" <<'PY'
+echo "==> Generating SubePlay.icns app icon..."
+python3 - "$APP_DIR/Contents/Resources/SubePlay.icns" <<'PY'
 import math, struct, sys, zlib
 
 out_icns = sys.argv[1]
@@ -116,17 +116,17 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>AeonFlux Player</string>
+    <string>SubePlay</string>
     <key>CFBundleExecutable</key>
-    <string>aeonflux-player</string>
+    <string>subeplay</string>
     <key>CFBundleIconFile</key>
-    <string>AeonFlux</string>
+    <string>SubePlay</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.aeonflux.player</string>
+    <string>com.subetech.subeplay</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>AeonFlux Player</string>
+    <string>SubePlay</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

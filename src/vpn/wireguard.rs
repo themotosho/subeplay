@@ -185,7 +185,7 @@ impl WgTunnel {
         let cfg_clone = config.clone();
 
         let worker = thread::Builder::new()
-            .name("aeonflux-wg-stack".to_string())
+            .name("subeplay-wg-stack".to_string())
             .spawn(move || {
                 run_wg_event_loop(
                     cfg_clone,

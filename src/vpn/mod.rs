@@ -1040,7 +1040,7 @@ mod tests {
 
         let backend = VpnBackend::LocalProxy {
             profile_id: "p1".to_string(),
-            local_proxy_url: "http://aeon:deadbeefcafebabe@127.0.0.1:41234".to_string(),
+            local_proxy_url: "http://sube:deadbeefcafebabe@127.0.0.1:41234".to_string(),
             display_addr: "127.0.0.1:41234".to_string(),
         };
         let b_dbg = format!("{backend:?}");

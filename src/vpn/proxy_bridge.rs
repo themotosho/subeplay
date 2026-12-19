@@ -37,7 +37,7 @@ impl Drop for ActiveProxyClientGuard {
 }
 
 /// Localhost-only authenticated HTTP/HTTPS CONNECT proxy bridge
-/// (`http://aeon:<token>@127.0.0.1:<port>`).
+/// (`http://sube:<token>@127.0.0.1:<port>`).
 /// Allows libmpv / FFmpeg, yt-dlp, and ureq to route all traffic through WireGuard,
 /// SOCKS5 (with remote DNS), or HTTP(S) VPN servers with zero admin rights, while
 /// rejecting unauthorized local processes or browser DNS-rebinding requests with 407.
@@ -68,7 +68,7 @@ impl LocalProxyBridge {
 
         let auth_token = security::random_hex_token(16)?;
         let expected_basic = Arc::new(
-            base64::engine::general_purpose::STANDARD.encode(format!("aeon:{auth_token}")),
+            base64::engine::general_purpose::STANDARD.encode(format!("sube:{auth_token}")),
         );
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -92,7 +92,7 @@ impl LocalProxyBridge {
         let upstream_clone = upstream.clone();
 
         let accept_thread = thread::Builder::new()
-            .name("aeonflux-vpn-bridge".to_string())
+            .name("subeplay-vpn-bridge".to_string())
             .spawn(move || {
                 while !stop_clone.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -111,7 +111,7 @@ impl LocalProxyBridge {
                             let tx = Arc::clone(&tx_clone);
                             let auth = Arc::clone(&expected_basic);
                             let _ = thread::Builder::new()
-                                .name("aeonflux-vpn-client".to_string())
+                                .name("subeplay-vpn-client".to_string())
                                 .spawn(move || {
                                     let _guard = guard;
                                     let _ = handle_client(stream, up, &auth, rx, tx);
@@ -139,7 +139,7 @@ impl LocalProxyBridge {
 
     /// Full authenticated proxy URL for `libmpv`, `ureq`, and `yt-dlp`. Never display in UI/logs.
     pub fn proxy_url(&self) -> String {
-        format!("http://aeon:{}@127.0.0.1:{}", self.auth_token, self.port)
+        format!("http://sube:{}@127.0.0.1:{}", self.auth_token, self.port)
     }
 
     /// Credential-free address safe to display in UI status badges.
@@ -206,7 +206,7 @@ fn handle_client(
 
     if !verify_proxy_basic_auth(&header_bytes, expected_basic) {
         let _ = client.write_all(
-            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"AeonFlux\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"SubePlay\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
         return Ok(());
     }
@@ -810,7 +810,7 @@ mod tests {
 
     #[test]
     fn verifies_proxy_auth_and_strips_local_token_before_upstream() {
-        let expected = base64::engine::general_purpose::STANDARD.encode("aeon:deadbeef");
+        let expected = base64::engine::general_purpose::STANDARD.encode("sube:deadbeef");
         let authed = format!(
             "GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {expected}\r\n\r\n"
         );

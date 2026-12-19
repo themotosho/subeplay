@@ -634,7 +634,7 @@ impl MpvPlayer {
     }
 
     /// Route libmpv / FFmpeg and yt-dlp network traffic through the local VPN proxy bridge
-    /// (e.g. `http://aeon:<token>@127.0.0.1:<port>`), or clear the proxy when disconnected.
+    /// (e.g. `http://sube:<token>@127.0.0.1:<port>`), or clear the proxy when disconnected.
     pub fn set_http_proxy(&self, proxy_url: Option<&str>) {
         match proxy_url.and_then(|raw| security::validate_proxy_url(raw).ok()) {
             Some(url) => {

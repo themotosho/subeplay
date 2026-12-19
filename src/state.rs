@@ -48,14 +48,14 @@ impl Default for SavedState {
 
 impl SavedState {
     /// Resolve the active `state.json` path:
-    /// 1. Explicit `--portable` flag or `AEONFLUX_PORTABLE=1`: `<portable_root>/portable_data/state.json`
-    /// 2. Auto-portable: if `portable_data/` or `aeonflux-state.json` exists next to the executable
-    ///    (or next to `AeonFlux Player.app` on macOS), store settings right beside the app!
+    /// 1. Explicit `--portable` flag or `SUBEPLAY_PORTABLE=1`: `<portable_root>/portable_data/state.json`
+    /// 2. Auto-portable: if `portable_data/` or `subeplay-state.json` exists next to the executable
+    ///    (or next to `SubePlay.app` on macOS), store settings right beside the app!
     /// 3. Standard OS config directory (`~/Library/Application Support`, `%APPDATA%`, `~/.config`).
     fn portable_root() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?;
         let exe_dir = exe.parent()?;
-        // Inside a macOS `.app` bundle (`Foo.app/Contents/MacOS/aeonflux-player`),
+        // Inside a macOS `.app` bundle (`Foo.app/Contents/MacOS/subeplay`),
         // look right next to the `.app` bundle first so portable USB / folder installs work cleanly.
         if exe_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS") {
             if let Some(contents) = exe_dir.parent() {
@@ -74,11 +74,11 @@ impl SavedState {
     fn portable_config_path() -> Option<PathBuf> {
         let root = Self::portable_root()?;
         let explicit_portable = std::env::args().any(|a| a == "--portable")
-            || std::env::var("AEONFLUX_PORTABLE")
+            || std::env::var("SUBEPLAY_PORTABLE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
-        let adjacent_file = root.join("aeonflux-state.json");
+        let adjacent_file = root.join("subeplay-state.json");
         if adjacent_file.is_file() {
             return Some(adjacent_file);
         }
@@ -95,13 +95,19 @@ impl SavedState {
         if let Some(portable) = Self::portable_config_path() {
             return Some(portable);
         }
-        ProjectDirs::from("dev", "aeonflux", "AeonFluxPlayer")
+        ProjectDirs::from("com", "subetech", "SubePlay")
             .map(|dirs| dirs.config_dir().join("state.json"))
     }
 
-    fn legacy_config_path() -> Option<PathBuf> {
-        ProjectDirs::from("dev", "fluxplayer", "FluxPlayer")
-            .map(|dirs| dirs.config_dir().join("state.json"))
+    fn legacy_config_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(dirs) = ProjectDirs::from("dev", "aeonflux", "AeonFluxPlayer") {
+            paths.push(dirs.config_dir().join("state.json"));
+        }
+        if let Some(dirs) = ProjectDirs::from("dev", "fluxplayer", "FluxPlayer") {
+            paths.push(dirs.config_dir().join("state.json"));
+        }
+        paths
     }
 
     pub fn load() -> Self {
@@ -112,8 +118,8 @@ impl SavedState {
                 }
             }
         }
-        // Seamless one-time migration from previous FluxPlayer config if present.
-        if let Some(legacy) = Self::legacy_config_path() {
+        // Seamless one-time migration from previous AeonFluxPlayer / FluxPlayer config if present.
+        for legacy in Self::legacy_config_paths() {
             if let Ok(text) = fs::read_to_string(&legacy) {
                 if let Ok(state) = serde_json::from_str::<Self>(&text) {
                     state.save();
@@ -331,7 +337,7 @@ mod tests {
 
     #[test]
     fn atomic_save_creates_owner_only_file() {
-        let dir = std::env::temp_dir().join(format!("aeonflux-state-test-{:x}", security::random_u64()));
+        let dir = std::env::temp_dir().join(format!("subeplay-state-test-{:x}", security::random_u64()));
         let path = dir.join("state.json");
         let state = SavedState::default();
         write_private_json_atomic(&path, &state).expect("atomic save should succeed");

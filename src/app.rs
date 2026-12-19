@@ -87,7 +87,7 @@ struct YouTubeResolveResult {
     result: Result<ResolvedYouTubeStream, String>,
 }
 
-pub struct AeonFluxApp {
+pub struct SubePlayApp {
     egui_ctx: egui::Context,
     player: MpvPlayer,
     renderer: Arc<Mutex<GlVideoRenderer>>,
@@ -150,7 +150,7 @@ pub struct AeonFluxApp {
     last_window_title: String,
 }
 
-impl AeonFluxApp {
+impl SubePlayApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial_targets: Vec<String>,
@@ -229,7 +229,7 @@ impl AeonFluxApp {
             scrubbing_time: None,
             osd: None,
             startup_error: None,
-            last_window_title: "AeonFlux Player".to_string(),
+            last_window_title: "SubePlay".to_string(),
         };
 
         if app.vpn.has_expressvpn() {
@@ -1459,9 +1459,9 @@ impl AeonFluxApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                paint_aeonflux_emblem(ui, 15.0);
+                                paint_subeplay_emblem(ui, 15.0);
                                 ui.label(
-                                    RichText::new("AeonFlux")
+                                    RichText::new("SubePlay")
                                         .strong()
                                         .color(TEXT_PRIMARY)
                                         .size(13.0),
@@ -3590,10 +3590,10 @@ impl AeonFluxApp {
                                 let title_row_w = 278.0_f32.min(ui.available_width());
                                 let pad = ((ui.available_width() - title_row_w) * 0.5).max(0.0);
                                 ui.add_space(pad);
-                                paint_aeonflux_emblem(ui, 30.0);
+                                paint_subeplay_emblem(ui, 30.0);
                                 ui.add_space(8.0);
                                 ui.label(
-                                    RichText::new("AeonFlux Player")
+                                    RichText::new("SubePlay")
                                         .size(31.0)
                                         .strong()
                                         .color(TEXT_PRIMARY),
@@ -4225,7 +4225,7 @@ impl AeonFluxApp {
         let mut delete_profile_id: Option<String> = None;
         let mut import_wg_dialog = false;
 
-        egui::Window::new("🛡 AeonFlux VPN")
+        egui::Window::new("🛡 SubePlay VPN")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -4307,7 +4307,7 @@ impl AeonFluxApp {
                                     } => {
                                         ui.label(
                                             RichText::new(format!(
-                                                "Region ID: {region_id}   •   Protocol: {}   •   System tunnel active for AeonFlux Player",
+                                                "Region ID: {region_id}   •   Protocol: {}   •   System tunnel active for SubePlay",
                                                 expressvpn::protocol_label(protocol)
                                             ))
                                             .size(11.5)
@@ -5184,7 +5184,7 @@ impl AeonFluxApp {
     }
 }
 
-impl eframe::App for AeonFluxApp {
+impl eframe::App for SubePlayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
             if self.last_pointer_pos != Some(pos) {
@@ -5294,16 +5294,16 @@ impl eframe::App for AeonFluxApp {
         // Update OS window title only when it changes.
         let win_title = if let Some(item) = self.playlist.current_item() {
             if !item.channels.is_empty() {
-                format!("{} — AeonFlux Player", item.active_display_title())
+                format!("{} — SubePlay", item.active_display_title())
             } else if !self.player.state.media_title.is_empty() {
-                format!("{} — AeonFlux Player", self.player.state.media_title)
+                format!("{} — SubePlay", self.player.state.media_title)
             } else {
-                format!("{} — AeonFlux Player", item.title)
+                format!("{} — SubePlay", item.title)
             }
         } else if !self.player.state.media_title.is_empty() {
-            format!("{} — AeonFlux Player", self.player.state.media_title)
+            format!("{} — SubePlay", self.player.state.media_title)
         } else {
-            "AeonFlux Player".to_string()
+            "SubePlay".to_string()
         };
         if win_title != self.last_window_title {
             self.last_window_title = win_title.clone();
@@ -5396,8 +5396,8 @@ fn paint_soft_glow(
     }
 }
 
-/// Vector-painted Apple Liquid Glass AeonFlux emblem (avoids missing Unicode glyph boxes).
-fn paint_aeonflux_emblem(ui: &mut egui::Ui, size: f32) {
+/// Vector-painted Apple Liquid Glass SubePlay emblem (avoids missing Unicode glyph boxes).
+fn paint_subeplay_emblem(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let p = ui.painter();
     let c = rect.center();

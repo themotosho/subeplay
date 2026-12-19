@@ -250,7 +250,7 @@ mod tests {
         );
         assert_eq!(sanitize_http_url_header("file:///etc/passwd"), None);
 
-        assert!(validate_proxy_url("http://aeon:deadbeef@127.0.0.1:8080").is_ok());
+        assert!(validate_proxy_url("http://sube:deadbeef@127.0.0.1:8080").is_ok());
         assert!(validate_proxy_url("http://127.0.0.1:8080,exec=calc").is_err());
         assert!(validate_proxy_url("http://127.0.0.1:8080\r\n").is_err());
         assert!(validate_proxy_url("http://127.0.0.1:8080/\r\nX-Inject: 1").is_err());
